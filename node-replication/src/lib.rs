@@ -22,6 +22,7 @@ extern crate logging;
 pub(crate) mod context;
 pub mod log;
 pub mod replica;
+pub(crate) mod slots;
 
 pub mod cnr;
 pub mod nr;

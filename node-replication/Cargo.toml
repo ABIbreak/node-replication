@@ -104,3 +104,5 @@ harness = false
 [[bench]]
 name = "chashbench"
 harness = false
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)'] }

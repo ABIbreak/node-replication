@@ -4,7 +4,6 @@
 //! Contains the shared Log, in a nutshell it's a multi-producer, multi-consumer
 //! circular-buffer.
 
-use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 use core::cell::Cell;
@@ -21,6 +20,7 @@ use static_assertions::const_assert;
 
 use crate::context::MAX_PENDING_OPS;
 use crate::replica::MAX_THREADS_PER_REPLICA;
+use crate::slots::Slots;
 
 /// A token that identifies a replica for a log.
 ///
@@ -135,7 +135,7 @@ where
     M: Default,
 {
     /// The actual log, a slice of entries.
-    pub(crate) slog: Box<[Cell<Entry<T, M>>]>,
+    pub(crate) slog: Slots<Cell<Entry<T, M>>>,
 
     /// Logical index into the above slice at which the log starts.
     pub(crate) head: CachePadded<AtomicUsize>,
@@ -154,6 +154,12 @@ where
     /// independently, we want to make sure that we don't garbage collect operations
     /// that haven't been executed by all replicas.
     pub(crate) ltails: [CachePadded<AtomicUsize>; MAX_REPLICAS_PER_LOG],
+
+    /// AI: Reclaim tail of each replica, set by the application when it has
+    /// AI: applied an entry but still needs data that the entry refers to.
+    /// AI: Garbage collection uses the smaller of this and the local tail;
+    /// AI: `usize::MAX` means unset.
+    pub(crate) dtails: [CachePadded<AtomicUsize>; MAX_REPLICAS_PER_LOG],
 
     /// Identifier that will be allocated to the next replica that registers with
     /// this Log. Also required to correctly index into ltails above.
@@ -237,7 +243,11 @@ where
         }
 
         // Convert it to a boxed slice, so we don't accidentially change the size
-        let raw = v.into_boxed_slice();
+        let raw = Slots::owned(v.into_boxed_slice());
+        Self::with_slots(raw, metadata)
+    }
+
+    fn with_slots(raw: Slots<Cell<Entry<T, M>>>, metadata: LM) -> Self {
 
         #[allow(clippy::declare_interior_mutable_const)]
         const LMASK_DEFAULT: CachePadded<Cell<bool>> = CachePadded::new(Cell::new(true));
@@ -246,6 +256,9 @@ where
         {
             #[allow(clippy::declare_interior_mutable_const)]
             const LTAIL_DEFAULT: CachePadded<AtomicUsize> = CachePadded::new(AtomicUsize::new(0));
+            #[allow(clippy::declare_interior_mutable_const)]
+            const DTAIL_DEFAULT: CachePadded<AtomicUsize> =
+                CachePadded::new(AtomicUsize::new(usize::MAX));
 
             Log {
                 slog: raw,
@@ -253,6 +266,7 @@ where
                 tail: CachePadded::new(AtomicUsize::new(0usize)),
                 ctail: CachePadded::new(AtomicUsize::new(0usize)),
                 ltails: [LTAIL_DEFAULT; MAX_REPLICAS_PER_LOG],
+                dtails: [DTAIL_DEFAULT; MAX_REPLICAS_PER_LOG],
                 next: CachePadded::new(AtomicUsize::new(1usize)),
                 lmasks: [LMASK_DEFAULT; MAX_REPLICAS_PER_LOG],
                 metadata,
@@ -270,6 +284,7 @@ where
                 tail: CachePadded::new(AtomicUsize::new(0usize)),
                 ctail: CachePadded::new(AtomicUsize::new(0usize)),
                 ltails: arr![CachePadded::new(AtomicUsize::new(0)); 3], // MAX_REPLICAS_PER_LOG
+                dtails: arr![CachePadded::new(AtomicUsize::new(usize::MAX)); 3],
                 next: CachePadded::new(AtomicUsize::new(1usize)),
                 lmasks: [LMASK_DEFAULT; MAX_REPLICAS_PER_LOG],
                 metadata,
@@ -413,12 +428,11 @@ where
     /// corresponding/lowest tail `idx` in the `Log`.
     pub(crate) fn find_min_tail(&self) -> (usize, usize) {
         let r = self.next.load(Ordering::Relaxed);
-        let (mut min_replica_idx, mut min_local_tail) = (0, self.ltails[0].load(Ordering::Relaxed));
+        let (mut min_replica_idx, mut min_local_tail) = (0, self.reclaim_tail(0));
 
         // Find the smallest local tail across all replicas.
         for idx in 1..r {
-            let cur_local_tail = self.ltails[idx - 1].load(Ordering::Relaxed);
-            //info!("Replica {} cur_local_tail {}.", idx - 1, cur_local_tail);
+            let cur_local_tail = self.reclaim_tail(idx - 1);
 
             if cur_local_tail < min_local_tail {
                 min_local_tail = cur_local_tail;
@@ -427,6 +441,31 @@ where
         }
 
         (min_replica_idx, min_local_tail)
+    }
+
+    #[inline(always)]
+    fn reclaim_tail(&self, idx: usize) -> usize {
+        let ltail = self.ltails[idx].load(Ordering::Acquire);
+        ltail.min(self.dtails[idx].load(Ordering::Acquire))
+    }
+
+    /// AI: Claims the replica slot `n` (1-based) of a log whose membership was
+    /// AI: fixed when it was created with [`Log::init_in`].
+    pub fn register_at(&self, n: usize) -> Option<LogToken> {
+        if n == 0 || n >= self.next.load(Ordering::Relaxed) {
+            return None;
+        }
+        Some(LogToken(n))
+    }
+
+    /// AI: Sets the reclaim tail of replica `idx`; see `dtails`.
+    pub fn set_dtail(&self, idx: &LogToken, dtail: usize) {
+        self.dtails[idx.0 - 1].store(dtail, Ordering::Release);
+    }
+
+    /// AI: The local tail of replica `idx`: entries below it are applied.
+    pub fn ltail(&self, idx: &LogToken) -> usize {
+        self.ltails[idx.0 - 1].load(Ordering::Acquire)
     }
 
     /// Resets the log. This is required for microbenchmarking the log; with
@@ -451,6 +490,7 @@ where
         // Next, reset replica-local metadata.
         for r in 0..MAX_REPLICAS_PER_LOG {
             self.ltails[r].store(0, Ordering::Relaxed);
+            self.dtails[r].store(usize::MAX, Ordering::Relaxed);
             self.lmasks[r].set(true);
         }
 
@@ -530,6 +570,68 @@ where
     #[inline(always)]
     pub(crate) fn get_ctail(&self) -> usize {
         self.ctail.load(Ordering::Relaxed)
+    }
+}
+
+impl<T, LM, M> Log<T, LM, M>
+where
+    T: Sized + Copy,
+    M: Default,
+{
+    /// AI: Bytes taken by the log header at the start of a placed log.
+    pub const fn header_bytes() -> usize {
+        size_of::<Self>().next_multiple_of(4096)
+    }
+
+    /// AI: Bytes needed to place a log of (at least) `entries` entries.
+    pub fn bytes_for(entries: usize) -> usize {
+        Self::header_bytes() + Self::entries_to_log_entries(entries) * Self::entry_size()
+    }
+
+    /// AI: Creates a log in `mem` for exactly `nodes` replicas, which claim
+    /// AI: their slots with [`Log::register_at`].
+    ///
+    /// # Safety
+    /// `mem` must be aligned to 64 bytes, valid for [`Log::bytes_for`]
+    /// bytes, and stay mapped at this address for the rest of the process.
+    pub unsafe fn init_in(
+        mem: *mut u8,
+        entries: usize,
+        nodes: usize,
+        metadata: LM,
+    ) -> &'static Self {
+        unsafe { &*Self::init_raw(mem, entries, nodes, metadata) }
+    }
+
+    pub(crate) unsafe fn init_raw(
+        mem: *mut u8,
+        entries: usize,
+        nodes: usize,
+        metadata: LM,
+    ) -> *mut Self {
+        assert!(nodes >= 1 && nodes <= MAX_REPLICAS_PER_LOG);
+        let num = Self::entries_to_log_entries(entries);
+        let log = mem as *mut Self;
+        unsafe {
+            let slots = mem.add(Self::header_bytes()) as *mut Cell<Entry<T, M>>;
+            for i in 0..num {
+                slots.add(i).write(Default::default());
+            }
+            log.write(Self::with_slots(Slots::empty(), metadata));
+            Slots::place(core::ptr::addr_of_mut!((*log).slog), slots, num);
+            (*log).next.store(nodes + 1, Ordering::Release);
+        }
+        log
+    }
+
+    /// AI: Refers to a log that another process created with
+    /// AI: [`Log::init_in`].
+    ///
+    /// # Safety
+    /// `mem` must hold a log created by [`Log::init_in`] with the same `T`,
+    /// `LM` and `M`, and stay mapped for the rest of the process.
+    pub unsafe fn attach(mem: *mut u8) -> &'static Self {
+        unsafe { &*(mem as *const Self) }
     }
 }
 
