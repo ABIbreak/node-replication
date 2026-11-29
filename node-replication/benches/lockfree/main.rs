@@ -2,10 +2,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
 //! Defines a hash-map that can be replicated.
-#![feature(test)]
-#![feature(get_mut_unchecked)]
-#![feature(bench_black_box)]
-#![feature(generic_associated_types)]
 
 use std::fmt::Debug;
 use std::marker::Sync;

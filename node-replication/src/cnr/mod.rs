@@ -23,7 +23,6 @@
 //! folder.
 //!
 //! ```rust
-//! #![feature(generic_associated_types)]
 //! use node_replication::cnr::Dispatch;
 //! use node_replication::cnr::LogMapper;
 //! use chashmap::CHashMap;

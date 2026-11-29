@@ -47,14 +47,15 @@ pub type ThreadIdx = usize;
 /// [`crate::nr::Replica::execute_mut`]. However it feels like this would hurt
 /// API ergonomics a lot.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub struct ReplicaToken(pub(crate) ThreadIdx);
+pub struct ReplicaToken(pub(crate) ThreadIdx, pub(crate) NotSend);
 
-/// Make it harder to accidentially use the same ReplicaToken on multiple
-/// threads.
-///
-/// That would be a disaster.
 #[cfg(not(feature = "async"))]
-impl !Send for ReplicaToken {}
+pub(crate) type NotSend = core::marker::PhantomData<*const ()>;
+#[cfg(feature = "async")]
+pub(crate) type NotSend = core::marker::PhantomData<()>;
+
+// AI: Make it harder to accidentially use the same ReplicaToken on multiple
+// threads (see `NotSend`). That would be a disaster.
 
 impl ReplicaToken {
     /// Creates a new ReplicaToken.
@@ -66,7 +67,7 @@ impl ReplicaToken {
     /// If `pub(test)` is ever supported, we should do that instead.
     #[doc(hidden)]
     pub unsafe fn new(tid: ThreadIdx) -> Self {
-        ReplicaToken(tid)
+        ReplicaToken(tid, core::marker::PhantomData)
     }
 
     /// Get the (replica specific) thread identifier for this particular token.

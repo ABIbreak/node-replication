@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
 //! Various tests for node-replication with the help of a stack.
-#![feature(generic_associated_types)]
 
 extern crate rand;
 extern crate std;

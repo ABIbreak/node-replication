@@ -3,7 +3,6 @@
 
 //! A minimal example that implements a replicated hashmap and inserts and reads
 //! from it using async functions.
-#![feature(generic_associated_types)]
 
 use std::collections::HashMap;
 use std::num::NonZeroUsize;

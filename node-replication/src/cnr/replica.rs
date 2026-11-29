@@ -5,7 +5,6 @@
 
 use core::cell::RefCell;
 use core::hint::spin_loop;
-use core::intrinsics::unlikely;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use alloc::sync::Arc;
@@ -155,7 +154,6 @@ where
     /// # Example
     ///
     /// ```
-    /// #![feature(generic_associated_types)]
     /// use node_replication::cnr::Dispatch;
     /// use node_replication::cnr::Log;
     /// use node_replication::cnr::LogMapper;
@@ -251,7 +249,7 @@ where
         // This is the preferred but unsafe mode of initialization as it avoids
         // putting the (often big) Replica object on the stack first.
         unsafe {
-            let uninit_ptr = Arc::get_mut_unchecked(&mut uninit_replica).as_mut_ptr();
+            let uninit_ptr = Arc::get_mut(&mut uninit_replica).unwrap().as_mut_ptr();
 
             uninit_ptr.write(Replica {
                 next: CachePadded::new(AtomicUsize::new(1)),
@@ -297,7 +295,6 @@ where
     /// # Example
     ///
     /// ```
-    /// #![feature(generic_associated_types)]
     /// use node_replication::cnr::Dispatch;
     /// use node_replication::cnr::Log;
     /// use node_replication::cnr::LogMapper;
@@ -378,7 +375,7 @@ where
                 continue;
             };
 
-            return Some(ReplicaToken(idx));
+            return Some(ReplicaToken(idx, core::marker::PhantomData));
         }
     }
 
@@ -388,7 +385,6 @@ where
     /// # Example
     ///
     /// ```
-    /// #![feature(generic_associated_types)]
     /// use node_replication::cnr::Dispatch;
     /// use node_replication::cnr::Log;
     /// use node_replication::cnr::LogMapper;
@@ -482,7 +478,6 @@ where
     /// # Example
     ///
     /// ```
-    /// #![feature(generic_associated_types)]
     /// use node_replication::cnr::Dispatch;
     /// use node_replication::cnr::Log;
     /// use node_replication::cnr::LogMapper;
@@ -592,7 +587,7 @@ where
                          is_read_op,
                          depends_on: Option<Arc<Vec<usize>>>|
                  -> bool {
-                    if unlikely(is_scan) {
+                    if is_scan {
                         let depends_on = depends_on.as_ref().unwrap();
                         self.handle_scan_op(o, thread_id, *logidx, rid, tid, is_read_op, depends_on)
                     } else {
@@ -636,7 +631,6 @@ where
     /// # Example
     ///
     /// ```
-    /// #![feature(generic_associated_types)]
     /// use node_replication::cnr::Dispatch;
     /// use node_replication::cnr::Log;
     /// use node_replication::cnr::LogMapper;
@@ -735,7 +729,6 @@ where
     /// # Example
     ///
     /// ```
-    /// #![feature(generic_associated_types)]
     /// use node_replication::cnr::Dispatch;
     /// use node_replication::cnr::Log;
     /// use node_replication::cnr::LogMapper;
@@ -1069,7 +1062,7 @@ where
                          is_read_op,
                          depends_on: Option<Arc<Vec<usize>>>|
              -> bool {
-                if unlikely(is_scan) {
+                if is_scan {
                     let depends_on = depends_on.as_ref().unwrap();
                     self.handle_scan_op(o, thread_id, hashidx, rid, tid, is_read_op, depends_on)
                 } else {
@@ -1247,10 +1240,10 @@ mod test {
             LogMetaData::new(1),
         ));
         let repl = Replica::<Data>::new(vec![slog]);
-        assert_eq!(repl.register(), Some(ReplicaToken(1)));
+        assert_eq!(repl.register(), Some(ReplicaToken(1, core::marker::PhantomData)));
         assert_eq!(repl.next.load(Ordering::SeqCst), 2);
         repl.next.store(17, Ordering::SeqCst);
-        assert_eq!(repl.register(), Some(ReplicaToken(17)));
+        assert_eq!(repl.register(), Some(ReplicaToken(17, core::marker::PhantomData)));
         assert_eq!(repl.next.load(Ordering::SeqCst), 18);
     }
 

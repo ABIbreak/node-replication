@@ -3,7 +3,6 @@
 
 //! Defines all default criterion benchmarks we run.
 #![allow(unused)]
-#![feature(generic_associated_types)]
 
 use std::sync::Arc;
 

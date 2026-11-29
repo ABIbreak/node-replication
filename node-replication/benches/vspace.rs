@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
 //! Evaluates a virtual address space implementation using node-replication.
-#![feature(generic_associated_types)]
 
 extern crate alloc;
 

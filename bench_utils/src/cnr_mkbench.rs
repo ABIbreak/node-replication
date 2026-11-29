@@ -701,7 +701,7 @@ where
                     }
                 }
             };
-            unsafe { Arc::get_mut_unchecked(&mut self.log[i]).update_closure(func) };
+            unsafe { (*(Arc::as_ptr(&self.log[i]) as *mut _)).update_closure(func) };
         }
 
         let thread_num = self.threads();

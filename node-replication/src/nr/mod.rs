@@ -22,7 +22,6 @@
 //! folder.
 //!
 //! ```
-//! #![feature(generic_associated_types)]
 //! use node_replication::nr::Dispatch;
 //! use std::collections::HashMap;
 //!
@@ -167,9 +166,8 @@ impl ThreadToken {
     }
 }
 
-/// To make it harder to use the same ThreadToken on multiple threads.
-#[cfg(not(feature = "async"))]
-impl !Send for ThreadToken {}
+// AI: ThreadToken is not Send without the `async` feature because it contains a
+// ReplicaToken.
 
 /// Argument that is passed to a user specified function (in
 /// [`NodeReplicated::new`]) to indicate that our thread will change the replica
@@ -283,12 +281,6 @@ pub enum NodeReplicatedError {
     OutOfMemory,
 }
 
-impl From<core::alloc::AllocError> for NodeReplicatedError {
-    fn from(_: core::alloc::AllocError) -> Self {
-        NodeReplicatedError::OutOfMemory
-    }
-}
-
 impl From<alloc::collections::TryReserveError> for NodeReplicatedError {
     fn from(_: alloc::collections::TryReserveError) -> Self {
         NodeReplicatedError::OutOfMemory
@@ -388,7 +380,7 @@ where
         log_size: usize,
     ) -> Result<Self, NodeReplicatedError> {
         assert!(num_replicas.get() < MAX_REPLICAS_PER_LOG);
-        let affinity_mngr = AffinityManager::new(Box::try_new(chg_mem_affinity)?);
+        let affinity_mngr = AffinityManager::new(Box::new(chg_mem_affinity));
         let log = Log::new_with_bytes(log_size, ());
 
         let mut replicas = Vec::new();
@@ -402,7 +394,7 @@ where
             let r = {
                 // Allocate the replica on the proper NUMA node
                 let _aff_tkn = affinity_mngr.switch(replica_id);
-                Box::try_new(Replica::new(log_token))?
+                Box::new(Replica::new(log_token))
                 // aff_tkn is dropped here
             };
 
@@ -458,7 +450,6 @@ where
     /// # Example
     ///
     /// ```
-    /// #![feature(generic_associated_types)]
     /// use core::num::NonZeroUsize;
     /// use node_replication::nr::NodeReplicated;
     /// use node_replication::nr::Dispatch;
@@ -523,7 +514,6 @@ where
     ///
     /// # Example
     /// ```
-    /// #![feature(generic_associated_types)]
     /// use core::num::NonZeroUsize;
     /// use node_replication::nr::NodeReplicated;
     /// use node_replication::nr::Dispatch;
@@ -639,7 +629,6 @@ where
     ///
     /// # Example
     /// ```
-    /// #![feature(generic_associated_types)]
     /// use core::num::NonZeroUsize;
     /// use node_replication::nr::NodeReplicated;
     /// use node_replication::nr::Dispatch;

@@ -194,7 +194,6 @@ where
     /// # Example
     ///
     /// ```
-    /// #![feature(generic_associated_types)]
     /// use node_replication::nr::Dispatch;
     /// use node_replication::nr::Log;
     /// use node_replication::nr::Replica;
@@ -357,7 +356,6 @@ where
     /// # Example
     ///
     /// ```
-    /// #![feature(generic_associated_types)]
     /// use node_replication::nr::Dispatch;
     /// use node_replication::nr::Log;
     /// use node_replication::nr::Replica;
@@ -413,7 +411,7 @@ where
                 continue;
             };
 
-            return Some(ReplicaToken(idx));
+            return Some(ReplicaToken(idx, core::marker::PhantomData));
         }
     }
 
@@ -438,7 +436,6 @@ where
     /// # Example
     ///
     /// ```
-    /// #![feature(generic_associated_types)]
     /// use node_replication::nr::Dispatch;
     /// use node_replication::nr::Log;
     /// use node_replication::nr::Replica;
@@ -535,7 +532,6 @@ where
     /// # Example
     ///
     /// ```
-    /// #![feature(generic_associated_types)]
     /// use node_replication::nr::Dispatch;
     /// use node_replication::nr::Log;
     /// use node_replication::nr::Replica;
@@ -959,10 +955,10 @@ pub(crate) mod test {
         let slog = Log::<<Data as Dispatch>::WriteOperation>::new_with_bytes(1024, ());
         let lt = slog.register().unwrap();
         let repl = Replica::<Data>::new(lt);
-        assert_eq!(repl.register(), Some(ReplicaToken(1)));
+        assert_eq!(repl.register(), Some(ReplicaToken(1, core::marker::PhantomData)));
         assert_eq!(repl.next.load(Ordering::SeqCst), 2);
         repl.next.store(17, Ordering::SeqCst);
-        assert_eq!(repl.register(), Some(ReplicaToken(17)));
+        assert_eq!(repl.register(), Some(ReplicaToken(17, core::marker::PhantomData)));
         assert_eq!(repl.next.load(Ordering::SeqCst), 18);
     }
 
