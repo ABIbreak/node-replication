@@ -19,7 +19,7 @@ use crossbeam_utils::CachePadded;
 use loom::sync::atomic::{AtomicUsize, Ordering};
 
 use super::context::Context;
-use super::log::{Log, LogToken};
+use super::log::{Log, LogPos, LogToken};
 use super::rwlock::RwLock;
 use super::Dispatch;
 
@@ -122,6 +122,9 @@ where
     /// against the shared-log ([`Log::register()`]). Required to pass to the
     /// log when consuming operations from the log.
     log_tkn: LogToken,
+
+    /// AI: A read-only replica only applies the log; it never appends.
+    read_only: bool,
 
     /// Stores the index of the thread currently doing flat combining. Field is
     /// zero if there isn't any thread actively performing flat-combining.
@@ -309,6 +312,14 @@ where
     ///   [`Copy`] of `d` is passed to every Replica object of the replicated
     ///   data-structure. If not, operations when executed on different replicas
     ///   may give different results.
+    /// AI: Like [`Replica::with_data`], for a replica that only applies the
+    /// AI: log; [`Replica::execute_mut`] panics on it.
+    pub fn with_data_read_only(log_tkn: LogToken, d: D) -> Replica<D> {
+        let mut r = Replica::with_data(log_tkn, d);
+        r.read_only = true;
+        r
+    }
+
     pub fn with_data(log_tkn: LogToken, d: D) -> Replica<D> {
         let mut contexts = Vec::with_capacity(MAX_THREADS_PER_REPLICA);
         // Add `MAX_THREADS_PER_REPLICA` contexts
@@ -318,6 +329,7 @@ where
 
         Replica {
             log_tkn,
+            read_only: false,
             combiner: CachePadded::new(AtomicUsize::new(0)),
             next: CachePadded::new(AtomicUsize::new(1)),
             contexts,
@@ -481,6 +493,7 @@ where
         op: <D as Dispatch>::WriteOperation,
         idx: ReplicaToken,
     ) -> Result<<D as Dispatch>::Response, ReplicaError<D>> {
+        assert!(!self.read_only, "execute_mut on a read-only replica");
         // Enqueue the operation onto the thread local batch and then try to flat combine.
         while !self.make_pending(op.clone(), idx.tid()) {}
         self.try_combine(slog)?;
@@ -690,11 +703,11 @@ where
         }
 
         let mut data = self.data.write(self.next.load(Ordering::Relaxed));
-        let mut f = |o: <D as Dispatch>::WriteOperation, _mine: bool| {
-            data.dispatch_mut(o);
+        let mut f = |o: <D as Dispatch>::WriteOperation, _mine: bool, at: LogPos| {
+            data.dispatch_mut_at(o, at);
         };
 
-        slog.exec(&self.log_tkn, &mut f);
+        slog.exec_at(&self.log_tkn, &mut f);
 
         v(&data);
 
@@ -737,6 +750,30 @@ where
     /// we don't need strict guarantees that the replica has advanced.
     /// [`Replica::sync`] can lead to "a thundering herd effect" if many threads
     /// call it at the same time.
+    /// AI: Whether some entry between this replica's local tail and the
+    /// AI: completed tail satisfies `f`. Returns `None` if another thread is
+    /// AI: applying the log right now.
+    pub fn try_scan<F: FnMut(&D::WriteOperation, LogPos) -> bool>(
+        &self,
+        slog: &Log<<D as Dispatch>::WriteOperation>,
+        f: F,
+    ) -> Option<bool> {
+        let _combiner_lock = self.acquire_combiner_lock()?;
+        let from = slog.ltail(&self.log_tkn);
+        let to = slog.get_ctail();
+        Some(from < to && slog.scan(from, to, f))
+    }
+
+    /// AI: The log token of this replica.
+    pub fn log_token(&self) -> &LogToken {
+        &self.log_tkn
+    }
+
+    /// AI: Tries once to apply outstanding entries of the log.
+    pub fn try_apply(&self, slog: &Log<<D as Dispatch>::WriteOperation>) {
+        self.try_sync(slog)
+    }
+
     #[inline(always)]
     pub(crate) fn try_sync(&self, slog: &Log<<D as Dispatch>::WriteOperation>) {
         // Try to become the combiner here. If this fails, then simply return.
@@ -803,13 +840,13 @@ where
         let next = self.next.load(Ordering::Relaxed);
         {
             let mut data = self.data.write(next);
-            let mut f = |o: <D as Dispatch>::WriteOperation, mine: bool| {
-                let _resp = data.dispatch_mut(o);
+            let mut f = |o: <D as Dispatch>::WriteOperation, mine: bool, at: LogPos| {
+                let _resp = data.dispatch_mut_at(o, at);
                 if mine {
                     panic!("Ups -- we just lost a result?");
                 }
             };
-            slog.exec(&self.log_tkn, &mut f);
+            slog.exec_at(&self.log_tkn, &mut f);
         }
     }
 
@@ -846,16 +883,13 @@ where
         // in here because operations on the log might need to be consumed for GC.
         let res = {
             let mut data = self.data.write(num_registered_threads);
-            let f = |o: <D as Dispatch>::WriteOperation, mine: bool| {
-                #[cfg(not(loom))]
-                let resp = data.dispatch_mut(o);
-                #[cfg(loom)]
-                let resp = data.dispatch_mut(o);
+            let f = |o: <D as Dispatch>::WriteOperation, mine: bool, at: LogPos| {
+                let resp = data.dispatch_mut_at(o, at);
                 if mine {
                     results.push(resp);
                 }
             };
-            match slog.append(&buffer, &self.log_tkn, f) {
+            match slog.append_with(&buffer, &self.log_tkn, D::bulk_len, f) {
                 Ok(None) => Ok(()),
                 Ok(Some(r)) => {
                     // We inserted the entries (and can apply them below), but
@@ -874,13 +908,13 @@ where
         // Execute outstanding operations on the shared log against this replica
         {
             let mut data = self.data.write(num_registered_threads);
-            let mut f = |o: <D as Dispatch>::WriteOperation, mine: bool| {
-                let resp = data.dispatch_mut(o);
+            let mut f = |o: <D as Dispatch>::WriteOperation, mine: bool, at: LogPos| {
+                let resp = data.dispatch_mut_at(o, at);
                 if mine {
                     results.push(resp)
                 }
             };
-            slog.exec(&self.log_tkn, &mut f);
+            slog.exec_at(&self.log_tkn, &mut f);
         }
 
         // Return/Enqueue responses back into the appropriate thread context(s).
@@ -905,6 +939,7 @@ pub(crate) mod test {
     extern crate std;
 
     use super::*;
+    use crate::nr::log::Bulk;
     use std::vec;
 
     // Really dumb data structure to test against the Replica and shared log.
@@ -931,7 +966,7 @@ pub(crate) mod test {
     // Tests whether we can construct a Replica given a log.
     #[test]
     fn test_replica_create() {
-        let slog = Log::<<Data as Dispatch>::WriteOperation>::new_with_bytes(1024, ());
+        let slog = Log::<<Data as Dispatch>::WriteOperation>::new_with_bytes(1024, Default::default());
         let lt = slog.register().unwrap();
         let repl = Replica::<Data>::new(lt);
         assert_eq!(repl.combiner.load(Ordering::SeqCst), 0);
@@ -952,7 +987,7 @@ pub(crate) mod test {
     // Tests whether we can register with this replica and receive an idx.
     #[test]
     fn test_replica_register() {
-        let slog = Log::<<Data as Dispatch>::WriteOperation>::new_with_bytes(1024, ());
+        let slog = Log::<<Data as Dispatch>::WriteOperation>::new_with_bytes(1024, Default::default());
         let lt = slog.register().unwrap();
         let repl = Replica::<Data>::new(lt);
         assert_eq!(repl.register(), Some(ReplicaToken(1, core::marker::PhantomData)));
@@ -965,7 +1000,7 @@ pub(crate) mod test {
     // Tests whether registering more than the maximum limit of threads per replica is disallowed.
     #[test]
     fn test_replica_register_none() {
-        let slog = Log::<<Data as Dispatch>::WriteOperation>::new_with_bytes(1024, ());
+        let slog = Log::<<Data as Dispatch>::WriteOperation>::new_with_bytes(1024, Default::default());
         let lt = slog.register().unwrap();
         let repl = Replica::<Data>::new(lt);
         repl.next
@@ -976,7 +1011,7 @@ pub(crate) mod test {
     // Tests that we can successfully allow operations to go pending on this replica.
     #[test]
     fn test_replica_make_pending() {
-        let slog = Log::<<Data as Dispatch>::WriteOperation>::new_with_bytes(1024, ());
+        let slog = Log::<<Data as Dispatch>::WriteOperation>::new_with_bytes(1024, Default::default());
         let lt = slog.register().unwrap();
         let repl = Replica::<Data>::new(lt);
         let mut o = vec![];
@@ -991,7 +1026,7 @@ pub(crate) mod test {
     // Tests that we can't pend operations on a context that is already full of operations.
     #[test]
     fn test_replica_make_pending_false() {
-        let slog = Log::<<Data as Dispatch>::WriteOperation>::new_with_bytes(1024, ());
+        let slog = Log::<<Data as Dispatch>::WriteOperation>::new_with_bytes(1024, Default::default());
         let lt = slog.register().unwrap();
         let repl = Replica::<Data>::new(lt);
         for _i in 0..Context::<u64, Result<u64, ()>>::batch_size() {
@@ -1035,7 +1070,7 @@ pub(crate) mod test {
     // Tests whether try_combine() fails if someone else is currently flat combining.
     #[test]
     fn test_replica_try_combine_fail() {
-        let slog = Log::<<Data as Dispatch>::WriteOperation>::new_with_bytes(1024, ());
+        let slog = Log::<<Data as Dispatch>::WriteOperation>::new_with_bytes(1024, Default::default());
         let lt = slog.register().unwrap();
         let repl = Replica::<Data>::new(lt);
 
@@ -1102,5 +1137,61 @@ pub(crate) mod test {
 
         let t1 = repl.register().expect("Failed to register with replica.");
         assert_eq!(Ok(2), repl.execute(&slog, 11, t1).unwrap());
+    }
+
+    #[derive(Default)]
+    pub(crate) struct Positions {
+        pub(crate) seen: vec::Vec<(u64, LogPos)>,
+    }
+
+    impl Dispatch for Positions {
+        type ReadOperation<'rop> = ();
+        type WriteOperation = u64;
+        type Response = LogPos;
+
+        fn dispatch<'rop>(&self, _op: Self::ReadOperation<'rop>) -> Self::Response {
+            self.seen.last().map(|s| s.1).unwrap_or_default()
+        }
+
+        fn dispatch_mut(&mut self, _op: Self::WriteOperation) -> Self::Response {
+            unreachable!()
+        }
+
+        fn dispatch_mut_at(&mut self, op: u64, at: LogPos) -> LogPos {
+            self.seen.push((op, at));
+            at
+        }
+
+        fn bulk_len(op: &u64) -> usize {
+            *op as usize
+        }
+    }
+
+    // AI: Tests that a writer gets the position of its own operation, and
+    // AI: that a read-only replica applies the same positions.
+    #[test]
+    fn test_replica_positions_and_read_only() {
+        let slog = Log::<u64>::new_with_bytes(1 << 20, Bulk::with_bytes(1 << 12));
+        let w = Replica::<Positions>::new(slog.register().unwrap());
+        let r = Replica::<Positions>::with_data_read_only(slog.register().unwrap(), Positions::default());
+        let wt = w.register().unwrap();
+        let rt = r.register().unwrap();
+        let a = w.execute_mut(&slog, 100, wt).unwrap();
+        let b = w.execute_mut(&slog, 0, wt).unwrap();
+        assert_eq!((a.idx, a.bulk_pos, a.bulk_len), (0, 0, 100));
+        assert_eq!((b.idx, b.bulk_pos, b.bulk_len), (1, 2, 0));
+        assert_eq!(r.try_scan(&slog, |op, at| *op == 100 && at.idx == 0), Some(true));
+        assert_eq!(r.try_scan(&slog, |op, _| *op == 7), Some(false));
+        assert_eq!(r.execute(&slog, (), rt).unwrap(), b);
+        assert_eq!(r.try_scan(&slog, |_, _| true), Some(false));
+    }
+
+    #[test]
+    #[should_panic(expected = "read-only")]
+    fn test_read_only_replica_cannot_append() {
+        let slog = Log::<u64>::new_with_bytes(1 << 20, Default::default());
+        let r = Replica::<Data>::with_data_read_only(slog.register().unwrap(), Data::default());
+        let rt = r.register().unwrap();
+        let _ = r.execute_mut(&slog, 1, rt);
     }
 }

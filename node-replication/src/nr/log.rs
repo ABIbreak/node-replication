@@ -14,7 +14,9 @@ pub use crate::log::GC_FROM_HEAD;
 
 pub use crate::log::WARN_THRESHOLD;
 
-pub type Log<T> = crate::log::Log<T, (), ()>;
+pub use super::bulk::{lines_for, Bulk, FlushMode, LogPos, Meta, LINE};
+
+pub type Log<T> = crate::log::Log<T, Bulk, Meta>;
 
 impl<T> Log<T>
 where
@@ -25,7 +27,7 @@ where
     /// # Example
     ///
     /// ```
-    /// use node_replication::log::Log;
+    /// use node_replication::nr::Log;
     ///
     /// // Operation type that will go onto the log.
     /// #[derive(Clone)]
@@ -34,7 +36,7 @@ where
     ///     Write(u64),
     /// }
     ///
-    /// let l = Log::<Operation, (), ()>::new_with_bytes(1 * 1024 * 1024, ());
+    /// let l = Log::<Operation>::new_with_bytes(1 * 1024 * 1024, Default::default());
     /// let idx = l.register().expect("Failed to register with the Log.");
     ///
     /// // The set of operations we would like to append. The order will
@@ -83,6 +85,23 @@ where
         idx: &LogToken,
         mut s: F,
     ) -> Result<Option<usize>, usize> {
+        self.append_with(ops, idx, |_| 0, |o, mine, _| s(o, mine))
+    }
+
+    /// AI: Like `append`, but reserves `bulk_len(op)` bytes of whole cache
+    /// AI: lines in the bulk ring for each operation, in log order. Entries
+    /// AI: without bulk data are complete as soon as they are appended; the
+    /// AI: others once `complete` is called for them. Reserving bulk space
+    /// AI: requires that a single replica appends.
+    #[inline(always)]
+    #[doc(hidden)]
+    pub fn append_with<B: Fn(&T) -> usize, F: FnMut(T, bool, LogPos)>(
+        &self,
+        ops: &[T],
+        idx: &LogToken,
+        bulk_len: B,
+        mut s: F,
+    ) -> Result<Option<usize>, usize> {
         let nops = ops.len();
         let mut iteration = 1;
         let mut waitgc = 1;
@@ -122,11 +141,30 @@ where
                     return Err(min_replica_idx);
                 }
                 waitgc += 1;
-                self.exec(idx, &mut s);
+                self.exec_at(idx, &mut s);
                 self.advance_head(idx, &mut s)?;
 
                 #[cfg(loom)]
                 loom::thread::yield_now();
+                continue;
+            }
+
+            let start = self.metadata.alloc.load(Ordering::Relaxed);
+            let mut end = start;
+            for op in ops {
+                let n = lines_for(bulk_len(op));
+                if n > 0 {
+                    assert!(n <= self.metadata.lines(), "bulk ring too small");
+                    end = self.metadata.fit(end, n) + n as u64;
+                }
+            }
+            if end != start && end - self.bulk_floor() > self.metadata.lines() as u64 {
+                if waitgc % WARN_THRESHOLD == 0 {
+                    let (min_replica_idx, _min_local_tail) = self.find_min_tail();
+                    return Err(min_replica_idx);
+                }
+                waitgc += 1;
+                self.exec_at(idx, &mut s);
                 continue;
             }
 
@@ -150,8 +188,16 @@ where
             };
 
             // Successfully reserved entries on the shared log. Add the operations in.
+            let mut at = start;
             for (i, op) in ops.iter().enumerate().take(nops) {
                 let e = self.slog[self.index(tail + i)].as_ptr();
+                let len = bulk_len(op);
+                let n = lines_for(len);
+                let pos = match n {
+                    0 => at,
+                    _ => self.metadata.fit(at, n),
+                };
+                at = pos + n as u64;
                 let mut m = self.lmasks[idx.0 - 1].get();
 
                 // This entry was just reserved so it should be dead (!= m). However, if
@@ -165,7 +211,15 @@ where
 
                 unsafe { (*e).operation = Some(op.clone()) };
                 unsafe { (*e).replica = idx.0 };
+                unsafe { (*e).metadata.bulk_pos = pos };
+                unsafe { (*e).metadata.bulk_len = len };
+                if len == 0 {
+                    unsafe { (*e).metadata.done.store(tail + i + 1, Ordering::Release) };
+                }
                 unsafe { (*e).alivef.store(m, Ordering::Release) };
+            }
+            if at != start {
+                self.metadata.alloc.store(at, Ordering::Relaxed);
             }
 
             // If needed, advance the head of the log forward to make room on the log.
@@ -209,7 +263,7 @@ where
     ///     Write(u64),
     /// }
     ///
-    /// let l = Log::<Operation>::new_with_bytes(1 * 1024 * 1024, ());
+    /// let l = Log::<Operation>::new_with_bytes(1 * 1024 * 1024, Default::default());
     /// let idx = l.register().expect("Failed to register with the Log.");
     /// let ops = [Operation::Write(100), Operation::Read];
     ///
@@ -235,6 +289,12 @@ where
     /// ```
     #[inline(always)]
     pub(crate) fn exec<F: FnMut(T, bool)>(&self, idx: &LogToken, d: &mut F) {
+        self.exec_at(idx, &mut |o, mine, _| d(o, mine))
+    }
+
+    /// AI: Like `exec`, but also passes each entry's position.
+    #[inline(always)]
+    pub(crate) fn exec_at<F: FnMut(T, bool, LogPos)>(&self, idx: &LogToken, d: &mut F) {
         // Load the logical log offset from which we must execute operations.
         let ltail = self.ltails[idx.0 - 1].load(Ordering::Relaxed);
 
@@ -276,9 +336,15 @@ where
             }
 
             unsafe {
+                let at = LogPos {
+                    idx: i,
+                    bulk_pos: (*e).metadata.bulk_pos,
+                    bulk_len: (*e).metadata.bulk_len,
+                };
                 d(
                     (*e).operation.as_ref().unwrap().clone(),
                     (*e).replica == idx.0,
+                    at,
                 )
             };
 
@@ -292,14 +358,18 @@ where
         // Update the completed tail after we've executed these operations. Also update
         // this replica's local tail.
         self.ctail.fetch_max(gtail, Ordering::Relaxed);
-        self.ltails[idx.0 - 1].store(gtail, Ordering::Relaxed);
+        self.ltails[idx.0 - 1].store(gtail, Ordering::Release);
     }
 
     /// Advances the head of the log forward. If a replica has stopped making
     /// progress, then this method will never return. Accepts a closure that is
     /// passed into exec() to ensure that this replica does not deadlock GC.
     #[inline(always)]
-    fn advance_head<F: FnMut(T, bool)>(&self, rid: &LogToken, mut s: &mut F) -> Result<(), usize> {
+    fn advance_head<F: FnMut(T, bool, LogPos)>(
+        &self,
+        rid: &LogToken,
+        mut s: &mut F,
+    ) -> Result<(), usize> {
         // Keep looping until we can advance the head and create some free space
         // on the log. If one of the replicas has stopped making progress, then
         // this method might never return.
@@ -318,7 +388,7 @@ where
                     return Err(min_replica_idx);
                 }
                 iteration += 1;
-                self.exec(rid, &mut s);
+                self.exec_at(rid, &mut s);
 
                 #[cfg(loom)]
                 loom::thread::yield_now();
@@ -334,8 +404,90 @@ where
             if f < min_local_tail + self.slog.len() - GC_FROM_HEAD {
                 return Ok(());
             } else {
-                self.exec(rid, &mut s);
+                self.exec_at(rid, &mut s);
             }
+        }
+    }
+
+    /// AI: The oldest bulk line that some replica may still read.
+    fn bulk_floor(&self) -> u64 {
+        let (_, min) = self.find_min_tail();
+        if min >= self.tail.load(Ordering::Acquire) {
+            return self.metadata.alloc.load(Ordering::Relaxed);
+        }
+        let e = self.slog[self.index(min)].as_ptr();
+        unsafe { (*e).metadata.bulk_pos }
+    }
+
+    /// AI: The address of bulk line `pos`; an entry's lines are contiguous.
+    pub fn bulk_ptr(&self, pos: u64) -> *mut u8 {
+        self.metadata.ptr(pos)
+    }
+
+    /// AI: Marks the bulk data of entry `idx` complete; flush it first.
+    pub fn complete(&self, idx: usize) {
+        let e = self.slog[self.index(idx)].as_ptr();
+        unsafe { (*e).metadata.done.store(idx + 1, Ordering::Release) };
+    }
+
+    /// AI: Whether the bulk data of entry `idx` is complete.
+    pub fn is_complete(&self, idx: usize) -> bool {
+        let e = self.slog[self.index(idx)].as_ptr();
+        unsafe { (*e).metadata.done.load(Ordering::Acquire) == idx + 1 }
+    }
+
+    /// AI: Calls `f` on the published entries `[from, to)` until it returns
+    /// AI: true, and returns whether it did. The caller keeps those entries
+    /// AI: from being reclaimed, e.g. by holding its replica's combiner lock
+    /// AI: so that its local tail stays at or below `from`.
+    pub fn scan<F: FnMut(&T, LogPos) -> bool>(&self, from: usize, to: usize, mut f: F) -> bool {
+        for i in from..to {
+            let e = self.slog[self.index(i)].as_ptr();
+            let found = unsafe {
+                let at = LogPos {
+                    idx: i,
+                    bulk_pos: (*e).metadata.bulk_pos,
+                    bulk_len: (*e).metadata.bulk_len,
+                };
+                f((*e).operation.as_ref().unwrap(), at)
+            };
+            if found {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+impl<T> Log<T>
+where
+    T: Sized + Copy,
+{
+    /// AI: Bytes needed to place a log of `entries` entries and `bulk_bytes`
+    /// AI: of bulk ring (rounded up to whole lines).
+    pub fn shm_bytes(entries: usize, bulk_bytes: usize) -> usize {
+        Self::bytes_for(entries) + lines_for(bulk_bytes) * LINE
+    }
+
+    /// AI: Creates a log with a bulk ring in `mem`; see [`Log::init_in`].
+    ///
+    /// # Safety
+    /// As for [`Log::init_in`], with `mem` valid for [`Log::shm_bytes`].
+    pub unsafe fn init_shared(
+        mem: *mut u8,
+        entries: usize,
+        nodes: usize,
+        bulk_bytes: usize,
+    ) -> &'static Self {
+        unsafe {
+            let log = Self::init_raw(mem, entries, nodes, Bulk::default());
+            let lines = mem.add(Self::bytes_for(entries)) as *mut super::bulk::Line;
+            let n = lines_for(bulk_bytes);
+            for i in 0..n {
+                lines.add(i).write(Default::default());
+            }
+            crate::slots::Slots::place(core::ptr::addr_of_mut!((*log).metadata.lines), lines, n);
+            &*log
         }
     }
 }
@@ -406,7 +558,7 @@ mod tests {
         l.ltails[3].store(799, Ordering::Relaxed);
 
         assert!(l
-            .advance_head(&lt, &mut |_o: Operation, _mine: bool| {})
+            .advance_head(&lt, &mut |_o: Operation, _mine: bool, _at: LogPos| {})
             .is_ok());
         assert_eq!(l.head.load(Ordering::Relaxed), 224);
     }
@@ -651,7 +803,7 @@ mod tests {
 
         assert_eq!(Log::<Arc<Operation>>::entry_size(), entry_size);
         let size: usize = total_entries * entry_size;
-        let l = Log::<Arc<Operation>>::new_with_bytes(size, ());
+        let l = Log::<Arc<Operation>>::new_with_bytes(size, Default::default());
         let lt = l.register().unwrap();
         let o1 = [Arc::new(Operation::Read)];
         let o2 = [Arc::new(Operation::Read)];
@@ -705,5 +857,149 @@ mod tests {
         };
         l.exec(&two, &mut f);
         assert_eq!(l.is_replica_synced_for_reads(&two, l.get_ctail()), true);
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    struct Blob(usize);
+
+    fn blob_len(b: &Blob) -> usize {
+        b.0
+    }
+
+    struct Region {
+        ptr: *mut u8,
+        layout: std::alloc::Layout,
+    }
+
+    impl Region {
+        fn new(bytes: usize) -> Region {
+            let layout = std::alloc::Layout::from_size_align(bytes, 4096).unwrap();
+            let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
+            assert!(!ptr.is_null());
+            Region { ptr, layout }
+        }
+    }
+
+    impl Drop for Region {
+        fn drop(&mut self) {
+            unsafe { std::alloc::dealloc(self.ptr, self.layout) };
+        }
+    }
+
+    const ENTRIES: usize = 2 * GC_FROM_HEAD;
+
+    #[test]
+    fn test_register_at_fixed_membership() {
+        let bytes = Log::<Blob>::shm_bytes(ENTRIES, 1024);
+        let r = Region::new(bytes);
+        let l = unsafe { Log::<Blob>::init_shared(r.ptr, ENTRIES, 3, 1024) };
+        assert!(l.register_at(0).is_none());
+        assert_eq!(l.register_at(1), Some(LogToken(1)));
+        assert_eq!(l.register_at(3), Some(LogToken(3)));
+        assert!(l.register_at(4).is_none());
+        assert_eq!(l.find_min_tail(), (0, 0));
+    }
+
+    #[test]
+    fn test_dtail_holds_back_gc() {
+        let l = Log::<Blob>::new_with_bytes(1 << 20, Bulk::with_bytes(4096));
+        let one = l.register().unwrap();
+        let two = l.register().unwrap();
+        let ops = [Blob(0), Blob(0), Blob(0)];
+        assert!(l.append(&ops, &one, |_, _| {}).is_ok());
+        l.exec(&one, &mut |_, _| {});
+        l.exec(&two, &mut |_, _| {});
+        assert_eq!(l.find_min_tail().1, 3);
+        l.set_dtail(&two, 1);
+        assert_eq!(l.find_min_tail(), (1, 1));
+        l.set_dtail(&two, usize::MAX);
+        assert_eq!(l.find_min_tail().1, 3);
+    }
+
+    #[test]
+    fn test_bulk_lines_in_log_order() {
+        let l = Log::<Blob>::new_with_bytes(1 << 20, Bulk::with_bytes(10 * LINE));
+        let one = l.register().unwrap();
+        let ops = [Blob(100), Blob(0), Blob(1), Blob(64)];
+        let mut seen = std::vec::Vec::new();
+        let f = |o: Blob, mine: bool, at: LogPos| {
+            assert!(mine);
+            seen.push((o, at));
+        };
+        assert!(l.append_with(&ops, &one, blob_len, f).is_ok());
+        l.exec_at(&one, &mut |o, _, at| seen.push((o, at)));
+        let pos: std::vec::Vec<_> = seen.iter().map(|(_, at)| (at.idx, at.bulk_pos, at.bulk_len)).collect();
+        assert_eq!(pos, [(0, 0, 100), (1, 2, 0), (2, 2, 1), (3, 3, 64)]);
+        assert!(!l.is_complete(0));
+        assert!(l.is_complete(1));
+        assert!(!l.is_complete(2));
+        l.complete(0);
+        assert!(l.is_complete(0));
+        assert_eq!(l.bulk_ptr(2) as usize - l.bulk_ptr(0) as usize, 2 * LINE);
+    }
+
+    #[test]
+    fn test_bulk_wraps_to_line_zero() {
+        let l = Log::<Blob>::new_with_bytes(1 << 20, Bulk::with_bytes(4 * LINE));
+        let one = l.register().unwrap();
+        let mut at = std::vec::Vec::new();
+        for op in [Blob(3 * LINE), Blob(2 * LINE)] {
+            assert!(l.append_with(&[op], &one, blob_len, |_, _, _| {}).is_ok());
+            l.exec_at(&one, &mut |_, _, p| at.push(p.bulk_pos));
+        }
+        assert_eq!(at, [0, 4]);
+        assert_eq!(l.bulk_ptr(4), l.bulk_ptr(0));
+    }
+
+    #[test]
+    fn test_bulk_full_waits_for_slow_replica() {
+        let l = Log::<Blob>::new_with_bytes(1 << 20, Bulk::with_bytes(4 * LINE));
+        let one = l.register().unwrap();
+        let two = l.register().unwrap();
+        let big = [Blob(3 * LINE)];
+        assert!(l.append_with(&big, &one, blob_len, |_, _, _| {}).is_ok());
+        l.exec_at(&one, &mut |_, _, _| {});
+        assert_eq!(l.append_with(&big, &one, blob_len, |_, _, _| {}), Err(1));
+        l.exec_at(&two, &mut |_, _, _| {});
+        l.set_dtail(&two, 0);
+        assert_eq!(l.append_with(&big, &one, blob_len, |_, _, _| {}), Err(1));
+        l.set_dtail(&two, usize::MAX);
+        assert!(l.append_with(&big, &one, blob_len, |_, _, _| {}).is_ok());
+    }
+
+    #[test]
+    fn test_scan_reports_matching_entries() {
+        let l = Log::<Blob>::new_with_bytes(1 << 20, Bulk::with_bytes(4096));
+        let one = l.register().unwrap();
+        let ops = [Blob(0), Blob(7), Blob(0)];
+        assert!(l.append_with(&ops, &one, |_| 0, |_, _, _| {}).is_ok());
+        assert!(l.scan(0, 3, |o, at| o.0 == 7 && at.idx == 1));
+        assert!(!l.scan(2, 3, |o, _| o.0 == 7));
+    }
+
+    #[test]
+    fn test_placed_log_is_relocatable() {
+        let bytes = Log::<Blob>::shm_bytes(ENTRIES, 8 * LINE);
+        let a = Region::new(bytes);
+        let l = unsafe { Log::<Blob>::init_shared(a.ptr, ENTRIES, 2, 8 * LINE) };
+        let one = l.register_at(1).unwrap();
+        let ops = [Blob(5), Blob(70)];
+        assert!(l.append_with(&ops, &one, blob_len, |_, _, _| {}).is_ok());
+        unsafe { core::ptr::write_bytes(l.bulk_ptr(0), 0xab, 5) };
+        l.complete(0);
+
+        let b = Region::new(bytes);
+        unsafe { core::ptr::copy_nonoverlapping(a.ptr, b.ptr, bytes) };
+        let m = unsafe { Log::<Blob>::attach(b.ptr) };
+        let two = m.register_at(2).unwrap();
+        let mut seen = std::vec::Vec::new();
+        m.exec_at(&two, &mut |o, mine, at| {
+            assert!(!mine);
+            let first = unsafe { *m.bulk_ptr(at.bulk_pos) };
+            seen.push((o, at.bulk_pos, first, m.is_complete(at.idx)));
+        });
+        assert_eq!(seen, [(Blob(5), 0, 0xab, true), (Blob(70), 1, 0, false)]);
+        assert!((m.bulk_ptr(0) as usize).wrapping_sub(b.ptr as usize) < bytes);
+        assert_eq!(m.ltail(&two), 2);
     }
 }

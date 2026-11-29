@@ -79,6 +79,7 @@ use reusable_box::ReusableBoxFuture;
 
 use arrayvec::ArrayVec;
 
+pub mod bulk;
 mod context;
 pub mod log;
 pub mod replica;
@@ -133,6 +134,19 @@ pub trait Dispatch {
     /// Method on the data structure that allows a write operation to be
     /// executed against it.
     fn dispatch_mut(&mut self, op: Self::WriteOperation) -> Self::Response;
+
+    /// AI: Like `dispatch_mut`, with the position of `op` in the log and in
+    /// AI: the bulk ring.
+    fn dispatch_mut_at(&mut self, op: Self::WriteOperation, at: log::LogPos) -> Self::Response {
+        let _ = at;
+        self.dispatch_mut(op)
+    }
+
+    /// AI: Bytes of bulk ring that `op` needs; see `Log::append_with`.
+    fn bulk_len(op: &Self::WriteOperation) -> usize {
+        let _ = op;
+        0
+    }
 }
 
 /// A token handed out to threads registered with replicas.
@@ -381,7 +395,7 @@ where
     ) -> Result<Self, NodeReplicatedError> {
         assert!(num_replicas.get() < MAX_REPLICAS_PER_LOG);
         let affinity_mngr = AffinityManager::new(Box::new(chg_mem_affinity));
-        let log = Log::new_with_bytes(log_size, ());
+        let log = Log::new_with_bytes(log_size, Default::default());
 
         let mut replicas = Vec::new();
         replicas.try_reserve(num_replicas.get())?;

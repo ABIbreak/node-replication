@@ -99,7 +99,7 @@ impl Dispatch for Stack {
 /// against a known correct implementation.
 #[test]
 fn sequential_test() {
-    let log = Log::<<Stack as Dispatch>::WriteOperation>::new_with_bytes(4 * 1024 * 1024, ());
+    let log = Log::<<Stack as Dispatch>::WriteOperation>::new_with_bytes(4 * 1024 * 1024, Default::default());
 
     let mut orng = thread_rng();
     let nop = 50;
@@ -284,7 +284,7 @@ fn parallel_push_sequential_pop_test() {
 
     let log = Arc::new(Log::<<Stack as Dispatch>::WriteOperation>::new_with_bytes(
         l * 1024 * 1024,
-        (),
+        Default::default(),
     ));
 
     let mut replicas = Vec::with_capacity(r);
@@ -353,7 +353,7 @@ fn parallel_push_and_pop_test() {
 
     let log = Arc::new(Log::<<Stack as Dispatch>::WriteOperation>::new_with_bytes(
         l * 1024 * 1024,
-        (),
+        Default::default(),
     ));
 
     let mut replicas = Vec::with_capacity(r);
@@ -445,7 +445,7 @@ fn replicas_are_equal() {
 
     let log = Arc::new(Log::<<Stack as Dispatch>::WriteOperation>::new_with_bytes(
         l * 1024 * 1024,
-        (),
+        Default::default(),
     ));
 
     let mut replicas = Vec::with_capacity(r);
