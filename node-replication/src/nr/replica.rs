@@ -658,7 +658,7 @@ where
     /// # Arguments
     /// - `slog`: The shared log.
     /// - `idx`: identifies this thread.
-    pub(crate) fn get_response(
+    pub fn get_response(
         &self,
         slog: &Log<<D as Dispatch>::WriteOperation>,
         idx: usize,
@@ -764,6 +764,17 @@ where
         let from = slog.ltail(&self.log_tkn);
         let to = slog.get_ctail();
         Some(from < to && slog.scan(from, to, f))
+    }
+
+    /// AI: Runs `op` against this replica as it is, without applying
+    /// AI: outstanding entries of the log first. The caller decides that
+    /// AI: none of those entries matter to `op`, e.g. with `try_scan`.
+    pub fn execute_local<'rop>(
+        &self,
+        op: <D as Dispatch>::ReadOperation<'rop>,
+        idx: ReplicaToken,
+    ) -> <D as Dispatch>::Response {
+        self.data.read(idx.tid() - 1).dispatch(op)
     }
 
     /// AI: The log token of this replica.
