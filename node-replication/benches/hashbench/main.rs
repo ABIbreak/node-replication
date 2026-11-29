@@ -21,6 +21,9 @@ use rand::distributions::Distribution;
 use rand::RngCore;
 use urcu_sys;
 
+// AI: Not in the urcu-sys 0.0.5 bindings; urcu/rculfhash.h: 1U << 0.
+const CDS_LFHT_AUTO_RESIZE: i32 = 1 << 0;
+
 fn main() {
     let args = std::env::args().filter(|e| e != "--bench");
     let matches = App::new("Concurrent HashMap Benchmarker")
@@ -471,7 +474,7 @@ impl RcuHashMap {
                 4194304, // initial hash-buckes  2^22
                 4194304, // minimal hash-buckets 2^22
                 8388608, // maximum hash-buckets 2^23
-                urcu_sys::CDS_LFHT_AUTO_RESIZE as i32,
+                CDS_LFHT_AUTO_RESIZE,
                 ptr::null_mut(),
             );
             assert_ne!(test_ht, ptr::null_mut());

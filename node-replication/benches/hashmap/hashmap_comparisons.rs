@@ -18,6 +18,9 @@ use urcu_sys;
 use super::{OpConcurrent, INITIAL_CAPACITY};
 use bench_utils::mkbench::DsInterface;
 
+// AI: Not in the urcu-sys 0.0.5 bindings; urcu/rculfhash.h: 1U << 0.
+const CDS_LFHT_AUTO_RESIZE: i32 = 1 << 0;
+
 /// It looks like a Replica but it's really a fully partitioned data-structure.
 ///
 /// This only makes sense to run with `ReplicaStrategy::PerThread`.
@@ -292,7 +295,7 @@ impl Default for RcuHashMap {
                 crate::INITIAL_CAPACITY as u64, // initial hash-buckes
                 crate::INITIAL_CAPACITY as u64, // minimal hash-buckets
                 crate::INITIAL_CAPACITY as u64, // maximum hash-buckets
-                urcu_sys::CDS_LFHT_AUTO_RESIZE as i32,
+                CDS_LFHT_AUTO_RESIZE,
                 ptr::null_mut(),
             );
 

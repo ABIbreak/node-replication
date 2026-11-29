@@ -701,7 +701,9 @@ where
                     }
                 }
             };
-            unsafe { (*(Arc::as_ptr(&self.log[i]) as *mut _)).update_closure(func) };
+            let log = Arc::as_ptr(&self.log[i])
+                as *mut Log<<R::D as Dispatch>::WriteOperation>;
+            unsafe { (*log).update_closure(func) };
         }
 
         let thread_num = self.threads();
