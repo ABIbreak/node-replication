@@ -137,7 +137,11 @@ pub trait Dispatch {
 
     /// AI: Like `dispatch_mut`, with the position of `op` in the log and in
     /// AI: the bulk ring.
-    fn dispatch_mut_at(&mut self, op: Self::WriteOperation, at: log::LogPos) -> Self::Response {
+    fn dispatch_mut_at(
+        &mut self,
+        op: Self::WriteOperation,
+        at: log::LogPos,
+    ) -> Self::Response {
         let _ = at;
         self.dispatch_mut(op)
     }

@@ -58,7 +58,10 @@ impl<E> Deref for Slots<E> {
             None if self.len == 0 => &[],
             None => unsafe {
                 let me = self as *const Self as *const u8;
-                core::slice::from_raw_parts(me.offset(self.off) as *const E, self.len)
+                core::slice::from_raw_parts(
+                    me.offset(self.off) as *const E,
+                    self.len,
+                )
             },
         }
     }

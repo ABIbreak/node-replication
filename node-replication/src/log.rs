@@ -428,7 +428,8 @@ where
     /// corresponding/lowest tail `idx` in the `Log`.
     pub(crate) fn find_min_tail(&self) -> (usize, usize) {
         let r = self.next.load(Ordering::Relaxed);
-        let (mut min_replica_idx, mut min_local_tail) = (0, self.reclaim_tail(0));
+        let (mut min_replica_idx, mut min_local_tail) =
+            (0, self.reclaim_tail(0));
 
         // Find the smallest local tail across all replicas.
         for idx in 1..r {
@@ -585,7 +586,8 @@ where
 
     /// AI: Bytes needed to place a log of (at least) `entries` entries.
     pub fn bytes_for(entries: usize) -> usize {
-        Self::header_bytes() + Self::entries_to_log_entries(entries) * Self::entry_size()
+        Self::header_bytes()
+            + Self::entries_to_log_entries(entries) * Self::entry_size()
     }
 
     /// AI: Creates a log in `mem` for exactly `nodes` replicas, which claim

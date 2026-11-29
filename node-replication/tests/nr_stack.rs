@@ -99,7 +99,10 @@ impl Dispatch for Stack {
 /// against a known correct implementation.
 #[test]
 fn sequential_test() {
-    let log = Log::<<Stack as Dispatch>::WriteOperation>::new_with_bytes(4 * 1024 * 1024, Default::default());
+    let log = Log::<<Stack as Dispatch>::WriteOperation>::new_with_bytes(
+        4 * 1024 * 1024,
+        Default::default(),
+    );
 
     let mut orng = thread_rng();
     let nop = 50;

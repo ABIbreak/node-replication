@@ -249,7 +249,8 @@ where
         // This is the preferred but unsafe mode of initialization as it avoids
         // putting the (often big) Replica object on the stack first.
         unsafe {
-            let uninit_ptr = Arc::get_mut(&mut uninit_replica).unwrap().as_mut_ptr();
+            let uninit_ptr =
+                Arc::get_mut(&mut uninit_replica).unwrap().as_mut_ptr();
 
             uninit_ptr.write(Replica {
                 next: CachePadded::new(AtomicUsize::new(1)),
@@ -1240,10 +1241,16 @@ mod test {
             LogMetaData::new(1),
         ));
         let repl = Replica::<Data>::new(vec![slog]);
-        assert_eq!(repl.register(), Some(ReplicaToken(1, core::marker::PhantomData)));
+        assert_eq!(
+            repl.register(),
+            Some(ReplicaToken(1, core::marker::PhantomData))
+        );
         assert_eq!(repl.next.load(Ordering::SeqCst), 2);
         repl.next.store(17, Ordering::SeqCst);
-        assert_eq!(repl.register(), Some(ReplicaToken(17, core::marker::PhantomData)));
+        assert_eq!(
+            repl.register(),
+            Some(ReplicaToken(17, core::marker::PhantomData))
+        );
         assert_eq!(repl.next.load(Ordering::SeqCst), 18);
     }
 
