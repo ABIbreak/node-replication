@@ -602,7 +602,9 @@ where
         // the shared log. If it isn't, then try to combine until it is synced up.
         let ctail = slog.get_ctail();
         while !slog.is_replica_synced_for_reads(&self.log_tkn, ctail) {
-            if let Err(e) = self.try_combine(slog) {
+            if self.read_only {
+                self.try_sync(slog);
+            } else if let Err(e) = self.try_combine(slog) {
                 return Err((e, op));
             }
             spin_loop();
@@ -662,7 +664,7 @@ where
         idx: usize,
     ) -> Result<<D as Dispatch>::Response, ReplicaError<D>> {
         let mut iter = 0;
-        let interval = 1 << 29;
+        let interval = 1 << 4;
 
         // Keep trying to retrieve a response from the thread context. After trying `interval`
         // times with no luck, try to perform flat combining to make some progress.

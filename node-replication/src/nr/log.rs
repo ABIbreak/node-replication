@@ -158,7 +158,8 @@ where
                     end = self.metadata.fit(end, n) + n as u64;
                 }
             }
-            if end != start && end - self.bulk_floor() > self.metadata.lines() as u64 {
+            let floor = self.bulk_floor();
+            if end != start && floor != start && end - floor > self.metadata.lines() as u64 {
                 if waitgc % WARN_THRESHOLD == 0 {
                     let (min_replica_idx, _min_local_tail) = self.find_min_tail();
                     return Err(min_replica_idx);
@@ -965,6 +966,18 @@ mod tests {
         assert_eq!(l.append_with(&big, &one, blob_len, |_, _, _| {}), Err(1));
         l.set_dtail(&two, usize::MAX);
         assert!(l.append_with(&big, &one, blob_len, |_, _, _| {}).is_ok());
+    }
+
+    #[test]
+    fn test_bulk_empty_ring_never_blocks_after_skip() {
+        let l = Log::<Blob>::new_with_bytes(1 << 20, Bulk::with_bytes(4 * LINE));
+        let one = l.register().unwrap();
+        let mut at = std::vec::Vec::new();
+        for op in [Blob(2 * LINE), Blob(3 * LINE), Blob(4 * LINE)] {
+            assert!(l.append_with(&[op], &one, blob_len, |_, _, _| {}).is_ok());
+            l.exec_at(&one, &mut |_, _, p| at.push(p.bulk_pos));
+        }
+        assert_eq!(at, [0, 4, 8]);
     }
 
     #[test]

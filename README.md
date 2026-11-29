@@ -40,7 +40,6 @@ To replicate a single-threaded data structure, one needs to implement `Dispatch`
 single-threaded HashMap from `std`.
 
 ```rust
-#![feature(generic_associated_types)]
 use std::collections::HashMap;
 use node_replication::nr::Dispatch;
 
