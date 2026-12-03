@@ -10,17 +10,17 @@
 //!
 //! This loom test is supposed to verify that this can't happen.
 //! See also: https://github.com/tokio-rs/loom
-#![feature(generic_associated_types)]
 #![cfg(loom)]
 
 // Run with:
-// RUSTFLAGS="--cfg loom" cargo test --test read_linearizes --release -- --nocapture
+// RUSTFLAGS="--cfg loom" cargo test --test nr_read_linearizes --release -- --nocapture
 
 use loom::sync::atomic::{AtomicBool, Ordering};
 use loom::sync::Arc;
 use loom::thread;
 
-use node_replication::nr::{Dispatch, Log, LogToken, Replica};
+use node_replication::nr::log::LogToken;
+use node_replication::nr::{Dispatch, Log, Replica, ReplicaError, ReplicaToken};
 
 #[derive(Eq, PartialEq, Clone, Copy, Debug)]
 enum OpWr {
@@ -63,6 +63,34 @@ impl Dispatch for TheCounter {
     }
 }
 
+fn read(r: &Replica<TheCounter>, log: &Log<OpWr>, idx: ReplicaToken) -> usize {
+    let mut res = r.execute(log, OpRd::Get, idx);
+    loop {
+        match res {
+            Ok(v) => return v,
+            Err((_e, op)) => {
+                drop(_e);
+                loom::thread::yield_now();
+                res = r.execute(log, op, idx);
+            }
+        }
+    }
+}
+
+fn increment(r: &Replica<TheCounter>, log: &Log<OpWr>, idx: ReplicaToken) -> usize {
+    let mut res = r.execute_mut(log, OpWr::Increment, idx);
+    loop {
+        match res {
+            Ok(v) => return v,
+            Err(ReplicaError::NoLogSpace(_, cl)) => {
+                loom::thread::yield_now();
+                res = r.execute_mut_locked(log, OpWr::Increment, idx, cl);
+            }
+            Err(ReplicaError::GcFailed(_)) => return read(r, log, idx),
+        }
+    }
+}
+
 // This is a simple variant of the test that ensures reads linearize in the
 // default case when there is no GC.
 #[test]
@@ -87,9 +115,7 @@ fn test_read_linearizes_no_gc() {
             let child = thread::spawn(move || {
                 let idx = r1a.register().expect("Failed to register with Replica.");
 
-                let cntr_val = r1a
-                    .execute_mut(&log, OpWr::Increment, idx)
-                    .expect("Succeeds");
+                let cntr_val = increment(&r1a, &log, idx);
 
                 assert_eq!(cntr_val, 1);
             });
@@ -101,7 +127,7 @@ fn test_read_linearizes_no_gc() {
             let child = thread::spawn(move || {
                 let idx = r1.register().expect("Failed to register with Replica.");
 
-                let cntr_val = r1.execute(&log, OpRd::Get, idx).expect("Succeeds");
+                let cntr_val = read(&r1, &log, idx);
                 assert!(cntr_val == 1 || cntr_val == 0);
 
                 tx.send(cntr_val).unwrap();
@@ -115,7 +141,7 @@ fn test_read_linearizes_no_gc() {
                 let idx = r2.register().expect("Failed to register with Replica.");
 
                 let observed_val = rx.recv().unwrap();
-                let cntr_val = r2.execute(&log, OpRd::Get, idx).expect("Succeeds");
+                let cntr_val = read(&r2, &log, idx);
 
                 assert!(
                     cntr_val >= observed_val,
@@ -150,13 +176,14 @@ fn test_read_linearizes_no_gc() {
 // trigger the bug but not enough to prove the absence of bugs.
 //
 // To execute just this test, run: `RUSTFLAGS="--cfg loom" cargo test --test
-// read_linearizes --release -- --nocapture test_read_linearizes_with_gc`
+// nr_read_linearizes --release -- --nocapture test_read_linearizes_with_gc`
 #[test]
 fn test_read_linearizes_with_gc() {
     let _r = env_logger::try_init().ok();
 
     let mut b = loom::model::Builder::new();
     b.max_duration = Some(core::time::Duration::from_secs(10));
+    b.max_branches = 100_000;
 
     b.check(move || {
         // Make a log with just 4 entries, on adding a second entry, we start GC
@@ -186,9 +213,7 @@ fn test_read_linearizes_with_gc() {
 
             let child = thread::spawn(move || {
                 let idx = r1a.register().expect("Failed to register with Replica.");
-                let cntr_val = r1a
-                    .execute_mut(&log, OpWr::Increment, idx)
-                    .expect("Succeeds");
+                let cntr_val = increment(&r1a, &log, idx);
                 assert_eq!(cntr_val, 1);
                 done.store(true, std::sync::atomic::Ordering::SeqCst);
             });
@@ -200,12 +225,12 @@ fn test_read_linearizes_with_gc() {
             let done = done.clone();
             let child = thread::spawn(move || {
                 let idx = r1.register().expect("Failed to register with Replica.");
-                let cntr_val = r1.execute(&log, OpRd::Get, idx).expect("Succeeds");
+                let cntr_val = read(&r1, &log, idx);
                 assert!(cntr_val == 1 || cntr_val == 0);
                 tx.send(cntr_val).unwrap();
 
                 while !done.load(Ordering::SeqCst) {
-                    let _cntr_val = r1.execute(&log, OpRd::Get, idx).expect("Succeeds");
+                    let _cntr_val = read(&r1, &log, idx);
                     loom::thread::yield_now();
                 }
             });
@@ -226,7 +251,7 @@ fn test_read_linearizes_with_gc() {
                     // never receives a value and won't execute the read on r2
                     // (which would let t1 resume from advance_log/GC)
                     if let Ok(observed_val) = rx.try_recv() {
-                        let cntr_val = r2.execute(&log, OpRd::Get, idx).expect("Succeeds");
+                        let cntr_val = read(&r2, &log, idx);
                         assert!(
                             cntr_val >= observed_val,
                             "we read cntr_val={}, but we received observed_val={} from t2",
@@ -236,7 +261,7 @@ fn test_read_linearizes_with_gc() {
                         break;
                     } else {
                         loom::thread::yield_now();
-                        let _cntr_val = r2.execute(&log, OpRd::Get, idx).expect("Succeeds");
+                        let _cntr_val = read(&r2, &log, idx);
                         continue;
                     }
                 }

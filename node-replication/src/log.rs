@@ -477,6 +477,7 @@ where
         // First, reset global metadata.
         self.head.store(0, Ordering::SeqCst);
         self.tail.store(0, Ordering::SeqCst);
+        self.commit_tail.store(0, Ordering::SeqCst);
         self.next.store(1, Ordering::SeqCst);
 
         // Next, reset replica-local metadata.

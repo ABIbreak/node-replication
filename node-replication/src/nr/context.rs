@@ -3,7 +3,7 @@
 
 //! NR specific Context.
 
-pub use crate::context::MAX_PENDING_OPS;
+use crate::context::MAX_PENDING_OPS;
 
 /// The NR per-thread context.
 ///

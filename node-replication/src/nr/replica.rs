@@ -485,7 +485,10 @@ where
         idx: ReplicaToken,
     ) -> Result<<D as Dispatch>::Response, ReplicaError<D>> {
         // Enqueue the operation onto the thread local batch and then try to flat combine.
-        while !self.make_pending(op.clone(), idx.tid()) {}
+        while !self.make_pending(op.clone(), idx.tid()) {
+            #[cfg(loom)]
+            loom::thread::yield_now();
+        }
         self.try_combine(slog)?;
 
         // Return the response to the caller function.
@@ -597,6 +600,8 @@ where
                 return Err((e, op));
             }
             spin_loop();
+            #[cfg(loom)]
+            loom::thread::yield_now();
         }
 
         return Ok(self.data.read(idx.tid() - 1).dispatch(op));
@@ -637,6 +642,8 @@ where
                 return Err((e, op));
             }
             spin_loop();
+            #[cfg(loom)]
+            loom::thread::yield_now();
         }
 
         Ok(self.data.read(idx.tid() - 1).dispatch(op))
@@ -653,7 +660,7 @@ where
         idx: usize,
     ) -> Result<<D as Dispatch>::Response, ReplicaError<D>> {
         let mut iter = 0;
-        let interval = 1 << 29;
+        let interval = if cfg!(loom) { 1 } else { 1 << 29 };
 
         // Keep trying to retrieve a response from the thread context. After trying `interval`
         // times with no luck, try to perform flat combining to make some progress.
@@ -664,6 +671,9 @@ where
             }
 
             iter += 1;
+
+            #[cfg(loom)]
+            loom::thread::yield_now();
 
             if iter == interval {
                 self.try_combine(slog)?;
@@ -691,6 +701,8 @@ where
         ) != Ok(0)
         {
             spin_loop();
+            #[cfg(loom)]
+            loom::thread::yield_now();
         }
 
         let mut data = self.data.write(self.next.load(Ordering::Relaxed));
@@ -729,6 +741,8 @@ where
         while !slog.is_replica_synced_for_reads(&self.log_tkn, ctail) {
             self.try_sync(slog);
             spin_loop();
+            #[cfg(loom)]
+            loom::thread::yield_now();
         }
     }
 

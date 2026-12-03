@@ -10,6 +10,8 @@ authors = [
   "Irina Calciu <icalciu@vmware.com>",
 ]
 
+[workspace]
+
 [profile.bench]
 debug = true
 

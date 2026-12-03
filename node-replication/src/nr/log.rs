@@ -507,6 +507,8 @@ mod tests {
         l.next.store(2, Ordering::Relaxed);
         l.tail
             .store(l.slog.len() - GC_FROM_HEAD - 1, Ordering::Relaxed);
+        l.commit_tail
+            .store(l.slog.len() - GC_FROM_HEAD - 1, Ordering::Relaxed);
         l.ltails[0].store(1024, Ordering::Relaxed);
         assert!(l.append(&o, &lt, |_o: Operation, _mine: bool| {}).is_ok());
 
@@ -535,6 +537,7 @@ mod tests {
         l.next.store(2, Ordering::Relaxed);
         l.head.store(2 * 8192, Ordering::Relaxed);
         l.tail.store(l.slog.len() - 10, Ordering::Relaxed);
+        l.commit_tail.store(l.slog.len() - 10, Ordering::Relaxed);
         assert!(l.append(&o, &lt, |_o: Operation, _mine: bool| {}).is_ok());
 
         assert_eq!(l.lmasks[0].get(), true);
@@ -650,6 +653,7 @@ mod tests {
         l.next.store(2, Ordering::SeqCst);
         l.head.store(2 * 8192, Ordering::SeqCst);
         l.tail.store(l.slog.len() - 10, Ordering::SeqCst);
+        l.commit_tail.store(l.slog.len() - 10, Ordering::SeqCst);
         assert!(l.append(&o, &lt, |_o: Operation, _mine| {}).is_ok());
 
         l.ltails[0].store(l.slog.len() - 10, Ordering::SeqCst);

@@ -3,7 +3,7 @@
 
 //! CNR specific Context.
 
-pub use crate::context::MAX_PENDING_OPS;
+use crate::context::MAX_PENDING_OPS;
 
 /// Pending operation meta-data for CNR.
 ///
