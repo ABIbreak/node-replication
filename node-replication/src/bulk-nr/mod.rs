@@ -37,7 +37,6 @@
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
-use core::fmt::Debug;
 use core::marker::Sync;
 use core::num::NonZeroUsize;
 #[cfg(not(loom))]
@@ -121,28 +120,18 @@ struct AffinityManager {
 }
 
 impl AffinityManager {
-    fn new(af_change_fn: Box<AffinityChangeFn>) -> Self {
-        Self { af_change_fn }
-    }
-
     fn switch(&self, rid: ReplicaId) -> AffinityToken<'_> {
-        AffinityToken::new(&self.af_change_fn, rid)
+        let old = (self.af_change_fn)(AffinityChange::Replica(rid));
+        AffinityToken {
+            af_chg_fn: &self.af_change_fn,
+            old,
+        }
     }
 }
 
 struct AffinityToken<'f> {
     af_chg_fn: &'f dyn Fn(AffinityChange) -> usize,
     old: usize,
-}
-
-impl<'f> AffinityToken<'f> {
-    fn new(
-        af_chg_fn: &'f dyn Fn(AffinityChange) -> usize,
-        rid: ReplicaId,
-    ) -> Self {
-        let old = af_chg_fn(AffinityChange::Replica(rid));
-        Self { af_chg_fn, old }
-    }
 }
 
 impl<'f> Drop for AffinityToken<'f> {
@@ -188,8 +177,9 @@ where
         F: Fn(AffinityChange) -> usize + Send + Sync + 'static,
     {
         assert!(num_replicas.get() <= MAX_REPLICAS_PER_LOG);
-        let affinity_mngr =
-            AffinityManager::new(Box::try_new(chg_mem_affinity)?);
+        let affinity_mngr = AffinityManager {
+            af_change_fn: Box::try_new(chg_mem_affinity)?,
+        };
         let mut replicas = Vec::new();
         replicas.try_reserve(num_replicas.get())?;
         for replica_id in 0..num_replicas.get() {
@@ -214,19 +204,15 @@ where
     D: Dispatch + Sized + Sync,
 {
     pub fn register(&self, replica_id: ReplicaId) -> Option<ThreadToken> {
-        if replica_id < self.replicas.len() {
-            let rtkn = self.replicas[replica_id].register()?;
-            Some(ThreadToken::new(replica_id, rtkn))
-        } else {
-            None
-        }
+        let r = self.replicas.get(replica_id)?;
+        Some(ThreadToken::new(replica_id, r.register()?))
     }
 
     pub fn execute_mut(
         &self,
-        op: <D as Dispatch>::WriteOperation,
+        op: D::WriteOperation,
         tkn: ThreadToken,
-    ) -> <D as Dispatch>::Response {
+    ) -> D::Response {
         self.replicas[tkn.rid].execute_mut(&self.log, op, tkn.rtkn)
     }
 
@@ -261,7 +247,7 @@ where
         &self,
         op: <D as Dispatch>::ReadOperation<'_>,
         tkn: ThreadToken,
-    ) -> <D as Dispatch>::Response {
+    ) -> D::Response {
         self.replicas[tkn.rid].execute(&self.log, op, tkn.rtkn)
     }
 
@@ -300,9 +286,9 @@ where
     #[cfg(feature = "async")]
     pub async fn async_execute_mut<'a>(
         &'a self,
-        op: <D as Dispatch>::WriteOperation,
+        op: D::WriteOperation,
         tkn: ThreadToken,
-        resp: &mut ReusableBoxFuture<'a, <D as Dispatch>::Response>,
+        resp: &mut ReusableBoxFuture<'a, D::Response>,
     ) {
         resp.set(async move { self.execute_mut(op, tkn) });
     }
@@ -312,7 +298,7 @@ where
         &'a self,
         op: <D as Dispatch>::ReadOperation<'rop>,
         tkn: ThreadToken,
-        resp: &mut ReusableBoxFuture<'a, <D as Dispatch>::Response>,
+        resp: &mut ReusableBoxFuture<'a, D::Response>,
     ) {
         resp.set(async move { self.execute(op, tkn) });
     }
@@ -323,13 +309,11 @@ where
     }
 }
 
-#[cfg(feature = "async")]
-#[cfg(test)]
+#[cfg(all(feature = "async", test, not(loom)))]
 mod test {
     use super::replica::test::Data;
     use super::reusable_box::ReusableBoxFuture;
     use super::*;
-    use core::num::NonZeroUsize;
 
     #[tokio::test]
     async fn test_box_reuse() {
@@ -337,19 +321,15 @@ mod test {
 
         let replicas = NonZeroUsize::new(1).unwrap();
         let log = Log::new_heap(0, 0);
-        let async_ds = NodeReplicated::<Data>::new(replicas, |_ac| 0, log)
-            .expect("Can't create Ds");
-        let ttkn = async_ds.register(0).expect("Unable to register with log");
+        let ds = NodeReplicated::<Data>::new(replicas, |_ac| 0, log).unwrap();
+        let ttkn = ds.register(0).expect("Unable to register with log");
 
-        let op = 0;
         let mut resp: ReusableBoxFuture<<Data as Dispatch>::Response> =
             ReusableBoxFuture::new(async move { Ok(0) });
-        async_ds.async_execute_mut(op, ttkn, &mut resp).await;
-        let res = block_on(&mut resp).unwrap();
-        assert_eq!(res, 107);
+        ds.async_execute_mut(0, ttkn, &mut resp).await;
+        assert_eq!(block_on(&mut resp).unwrap(), 107);
 
-        async_ds.async_execute(op, ttkn, &mut resp);
-        let res = block_on(resp).unwrap();
-        assert_eq!(res, 1);
+        ds.async_execute(0, ttkn, &mut resp);
+        assert_eq!(block_on(resp).unwrap(), 1);
     }
 }
