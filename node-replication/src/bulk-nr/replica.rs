@@ -14,7 +14,7 @@ use loom::sync::atomic::{AtomicUsize, Ordering};
 
 use super::context::Context;
 use super::log::WARN_THRESHOLD;
-use super::log::{lines_for, Log, LogOp, LogToken};
+use super::log::{lines_for, AppendError, Log, LogOp, LogToken};
 use super::log::{DBATCH_MAX, LINE};
 use super::rwlock::RwLock;
 use super::Dispatch;
@@ -39,6 +39,7 @@ where
     inflight: RefCell<[usize; MAX_THREADS_PER_REPLICA]>,
     result: RefCell<Vec<(R<D>, usize)>>,
     dcursor: Cell<usize>,
+    rr: Cell<usize>,
     data: CachePadded<RwLock<D>>,
 }
 
@@ -119,6 +120,7 @@ where
             inflight: RefCell::new([0; MAX_THREADS_PER_REPLICA]),
             result: RefCell::new(Vec::with_capacity(cap)),
             dcursor: Cell::new(0),
+            rr: Cell::new(0),
             data: CachePadded::new(RwLock::<D>::new(d)),
         }
     }
@@ -222,7 +224,7 @@ where
     pub fn verify<F: FnMut(&D)>(&self, slog: &Log<W<D>>, mut v: F) {
         let _lock = self.acquire_combiner_lock_blocking();
         let mut data = self.data.write(self.next.load(Ordering::Relaxed));
-        self.exec_locked(slog, &mut data, &mut |_r, _ls| {});
+        self.exec_drain_locked(slog, &mut data, &mut |_r, _ls| {});
         v(&data);
     }
 
@@ -239,7 +241,7 @@ where
     pub fn try_sync(&self, slog: &Log<W<D>>) {
         if let Some(_lock) = self.acquire_combiner_lock() {
             let mut data = self.data.write(self.next.load(Ordering::Relaxed));
-            self.exec_locked(slog, &mut data, &mut |_r, _ls| {
+            self.exec_drain_locked(slog, &mut data, &mut |_r, _ls| {
                 panic!("Ups -- we just lost a result?");
             });
         }
@@ -249,7 +251,7 @@ where
         self.try_sync(slog);
     }
 
-    fn exec_locked<F: FnMut(R<D>, usize)>(
+    fn exec_drain_locked<F: FnMut(R<D>, usize)>(
         &self,
         slog: &Log<W<D>>,
         data: &mut D,
@@ -262,6 +264,13 @@ where
             }
         };
         slog.exec(&self.log_tkn, &mut f);
+        self.drain_locked(slog, data);
+    }
+
+    fn drain_locked(&self, slog: &Log<W<D>>, _data: &mut D) {
+        let dc = slog.dcommit();
+        let v = core::cmp::min(dc, self.dcursor.get());
+        slog.set_dltail(&self.log_tkn, v);
     }
 
     fn acquire_combiner_lock(&self) -> Option<CombinerLock<D>> {
@@ -298,19 +307,37 @@ where
         }
     }
 
+    fn order(&self, n: usize) -> impl Iterator<Item = usize> {
+        let m = n.saturating_sub(1);
+        let start = self.rr.get();
+        (0..m).map(move |j| 1 + (start + j) % m)
+    }
+
     fn collect_thread_ops(
         &self,
         n: usize,
+        cap: usize,
         buffer: &mut Vec<LogOp<W<D>>>,
         operations: &mut [usize],
     ) {
-        for i in 1..n {
+        let mut lines = 0;
+        let mut full = false;
+        for i in self.order(n) {
             let c = &self.contexts[i - 1];
             let (h, t) = c.window();
+            let mut k = 0;
             for j in h..t {
-                buffer.push(c.op_at(j));
+                let op = c.op_at(j);
+                let l = lines_for(op.bytes);
+                if l > 0 && (full || lines + l > cap) {
+                    full = true;
+                    break;
+                }
+                lines += l;
+                buffer.push(op);
+                k += 1;
             }
-            operations[i - 1] = t - h;
+            operations[i - 1] = k;
         }
     }
 
@@ -329,12 +356,15 @@ where
 
         {
             let mut data = self.data.write(n);
-            self.exec_locked(slog, &mut data, &mut |_r, _ls| {
+            self.exec_drain_locked(slog, &mut data, &mut |_r, _ls| {
                 panic!("Ups -- we just lost a result?");
             });
         }
 
-        self.collect_thread_ops(n, &mut buffer, operations.as_mut_slice());
+        let avail = (slog.refresh_dhead() + slog.data_len())
+            .saturating_sub(slog.dtail());
+        let cap = core::cmp::min(DBATCH_MAX, avail);
+        self.collect_thread_ops(n, cap, &mut buffer, operations.as_mut_slice());
         starts.clear();
         starts.resize(buffer.len(), 0);
 
@@ -363,9 +393,27 @@ where
                     }
                     {
                         let mut data = self.data.write(n);
-                        self.exec_locked(slog, &mut data, &mut |r, ls| {
-                            results.push((r, ls))
-                        });
+                        self.exec_drain_locked(
+                            slog,
+                            &mut data,
+                            &mut |r, ls| results.push((r, ls)),
+                        );
+                    }
+                    if let AppendError::NoDataSpace(_) = e {
+                        debug_assert!(results.is_empty());
+                        buffer.clear();
+                        self.collect_thread_ops(
+                            n,
+                            0,
+                            &mut buffer,
+                            operations.as_mut_slice(),
+                        );
+                        if buffer.is_empty() {
+                            return;
+                        }
+                        starts.clear();
+                        starts.resize(buffer.len(), 0);
+                        continue;
                     }
                     spin_loop();
                     #[cfg(loom)]
@@ -376,7 +424,7 @@ where
 
         {
             let mut data = self.data.write(n);
-            self.exec_locked(slog, &mut data, &mut |r, ls| {
+            self.exec_drain_locked(slog, &mut data, &mut |r, ls| {
                 results.push((r, ls))
             });
         }
@@ -387,13 +435,14 @@ where
         }
 
         let mut it = results.drain(..);
-        for i in 1..n {
+        for i in self.order(n) {
             for _ in 0..operations[i - 1] {
                 let (r, ls) = it.next().expect("missing response");
                 self.contexts[i - 1].enqueue_resp(r, ls);
             }
             operations[i - 1] = 0;
         }
+        self.rr.set(self.rr.get().wrapping_add(1));
     }
 }
 
@@ -452,6 +501,46 @@ pub(crate) mod test {
         assert_eq!((a, b, c), (0, 2, 2));
         repl.verify(&slog, |d| {
             assert_eq!(d.lines, std::vec![(100, 0), (0, 2), (64, 2)]);
+        });
+    }
+
+    #[test]
+    fn collect_caps_bulk_lines() {
+        let slog = Log::<u64>::new_heap(0, 0);
+        let lt = slog.register().unwrap();
+        let repl = Replica::<Data>::new(lt);
+        let _t1 = repl.register().unwrap();
+        let _t2 = repl.register().unwrap();
+        let big = DBATCH_MAX * LINE / 2;
+        repl.contexts[0].enqueue(LogOp { op: 1, bytes: big });
+        repl.contexts[0].enqueue(LogOp { op: 2, bytes: 0 });
+        repl.contexts[0].enqueue(LogOp {
+            op: 3,
+            bytes: big + 1,
+        });
+        repl.contexts[0].enqueue(LogOp { op: 4, bytes: 0 });
+        repl.contexts[1].enqueue(LogOp { op: 5, bytes: 0 });
+        repl.contexts[1].enqueue(LogOp { op: 6, bytes: big });
+        repl.contexts[1].enqueue(LogOp { op: 7, bytes: 0 });
+        let mut buf = Vec::new();
+        let mut ops = [0; MAX_THREADS_PER_REPLICA];
+        let n = repl.next.load(Ordering::Relaxed);
+        repl.collect_thread_ops(n, DBATCH_MAX, &mut buf, &mut ops);
+        let got: Vec<u64> = buf.iter().map(|o| o.op).collect();
+        assert_eq!(got, std::vec![1, 2, 5]);
+        assert_eq!(&ops[..2], &[2, 1]);
+
+        repl.try_combine(&slog);
+        assert_eq!(repl.contexts[0].window(), (2, 4));
+        repl.try_combine(&slog);
+        assert_eq!(repl.contexts[0].window(), (2, 4));
+        assert_eq!(repl.contexts[1].window(), (3, 3));
+        repl.try_combine(&slog);
+        assert_eq!(repl.contexts[0].window(), (4, 4));
+        repl.verify(&slog, |d| {
+            let ls: Vec<usize> = d.lines.iter().map(|x| x.1).collect();
+            let h = DBATCH_MAX / 2;
+            assert_eq!(ls, std::vec![0, h, h, h, 2 * h, 2 * h, 3 * h + 1]);
         });
     }
 }

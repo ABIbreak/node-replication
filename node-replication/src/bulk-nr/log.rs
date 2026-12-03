@@ -102,7 +102,9 @@ pub struct LogInner {
     mcs_tail: CachePadded<AtomicUsize>,
     qnodes: [CachePadded<QNode>; MAX_REPLICAS_PER_LOG],
     pub(crate) dtail: CachePadded<AtomicUsize>,
+    pub(crate) dhead: CachePadded<AtomicUsize>,
     pub(crate) dcommit: CachePadded<AtomicUsize>,
+    pub(crate) dltails: [CachePadded<AtomicUsize>; MAX_REPLICAS_PER_LOG],
 }
 
 impl LogInner {
@@ -119,7 +121,11 @@ impl LogInner {
             mcs_tail: CachePadded::new(AtomicUsize::new(NIL)),
             qnodes: core::array::from_fn(|_| CachePadded::new(QNode::new())),
             dtail: CachePadded::new(AtomicUsize::new(0)),
+            dhead: CachePadded::new(AtomicUsize::new(0)),
             dcommit: CachePadded::new(AtomicUsize::new(0)),
+            dltails: core::array::from_fn(|_| {
+                CachePadded::new(AtomicUsize::new(0))
+            }),
         }
     }
 
@@ -194,6 +200,7 @@ impl Default for LogInner {
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum AppendError {
     NoLogSpace(usize),
+    NoDataSpace(usize),
 }
 
 pub struct Log<W: Copy> {
@@ -318,12 +325,25 @@ impl<W: Copy> Log<W> {
         self.inner.ltails[r].load(Ordering::Acquire)
     }
 
+    pub fn dhead(&self) -> usize {
+        self.inner.dhead.load(Ordering::Acquire)
+    }
+
     pub fn dtail(&self) -> usize {
         self.inner.dtail.load(Ordering::Acquire)
     }
 
     pub fn dcommit(&self) -> usize {
         self.inner.dcommit()
+    }
+
+    pub fn dltail(&self, r: usize) -> usize {
+        self.inner.dltails[r].load(Ordering::Acquire)
+    }
+
+    #[doc(hidden)]
+    pub fn set_dltail(&self, idx: &LogToken, v: usize) {
+        self.inner.dltails[idx.0 - 1].fetch_max(v, Ordering::AcqRel);
     }
 
     pub fn writer(&self) -> BulkWriter<'_> {
@@ -354,6 +374,28 @@ impl<W: Copy> Log<W> {
         } else {
             best
         }
+    }
+
+    pub(crate) fn min_dltail(&self) -> (usize, usize) {
+        let n = self.registered();
+        let mut best = (0, usize::MAX);
+        for r in 0..n {
+            let t = self.inner.dltails[r].load(Ordering::Acquire);
+            if t < best.1 {
+                best = (r, t);
+            }
+        }
+        if best.1 == usize::MAX {
+            (0, self.dhead())
+        } else {
+            best
+        }
+    }
+
+    pub fn refresh_dhead(&self) -> usize {
+        let (_, m) = self.min_dltail();
+        let prev = self.inner.dhead.fetch_max(m, Ordering::AcqRel);
+        core::cmp::max(prev, m)
     }
 
     #[inline(always)]
@@ -388,6 +430,7 @@ impl<W: Copy> Log<W> {
         assert!(need <= DBATCH_MAX);
         let me = idx.0 - 1;
         let len = self.ops.len();
+        let dcap = self.data.len();
         let mut waitgc = 1;
 
         loop {
@@ -415,6 +458,12 @@ impl<W: Copy> Log<W> {
             }
 
             let dtail = self.inner.dtail.load(Ordering::Acquire);
+            if need > 0 && dtail + need > self.refresh_dhead() + dcap {
+                self.inner.mcs_release(me);
+                let (r, _) = self.min_dltail();
+                return Err(AppendError::NoDataSpace(r));
+            }
+
             let advance = tail + nops > head + len - GC_FROM_HEAD;
             self.inner.tail.store(tail + nops, Ordering::Release);
             self.inner.dtail.store(dtail + need, Ordering::Release);
@@ -534,13 +583,14 @@ impl<W: Copy> Log<W> {
         for c in [&i.head, &i.tail, &i.ctail, &i.commit_tail] {
             c.store(0, Ordering::SeqCst);
         }
-        for c in [&i.dtail, &i.dcommit] {
+        for c in [&i.dtail, &i.dhead, &i.dcommit] {
             c.store(0, Ordering::SeqCst);
         }
         i.next.store(1, Ordering::SeqCst);
         i.mcs_tail.store(NIL, Ordering::SeqCst);
         for r in 0..MAX_REPLICAS_PER_LOG {
             i.ltails[r].store(0, Ordering::SeqCst);
+            i.dltails[r].store(0, Ordering::SeqCst);
         }
         for e in self.ops.iter() {
             ptr::write(e.as_ptr(), Entry::default());
@@ -674,12 +724,27 @@ mod tests {
                     })
                     .collect();
                 let mut starts = vec![0; ops.len()];
-                let mut f = |o: LogOp<u64>, _m: bool| {
-                    seen[who].push(cursors[who]);
-                    cursors[who] += lines_for(o.bytes);
-                };
-                l.append(&ops, &mut starts, t, &mut f).unwrap();
-                for o in ops.iter() {
+                loop {
+                    let mut f = |o: LogOp<u64>, _m: bool| {
+                        seen[who].push(cursors[who]);
+                        cursors[who] += lines_for(o.bytes);
+                    };
+                    match l.append(&ops, &mut starts, t, &mut f) {
+                        Ok(_) => break,
+                        Err(_) => {
+                            for (w, tt) in [(0usize, &a), (1usize, &b)] {
+                                let mut g = |o: LogOp<u64>, _m: bool| {
+                                    seen[w].push(cursors[w]);
+                                    cursors[w] += lines_for(o.bytes);
+                                };
+                                l.exec(tt, &mut g);
+                                l.set_dltail(tt, cursors[w]);
+                            }
+                        }
+                    }
+                }
+                for (i, o) in ops.iter().enumerate() {
+                    l.commit_bulk(starts[i], &vec![1u8; o.bytes]);
                     lines_total += lines_for(o.bytes);
                 }
                 expected.extend_from_slice(&starts);
@@ -689,10 +754,11 @@ mod tests {
                         cursors[w] += lines_for(o.bytes);
                     };
                     l.exec(tt, &mut g);
+                    l.set_dltail(tt, cursors[w]);
                 }
             }
         }
-        assert!(l.dtail() > 3 * cap);
+        assert!(l.dhead() > cap);
         assert_eq!(seen[0], expected);
         assert_eq!(seen[1], expected);
     }
@@ -713,6 +779,25 @@ mod tests {
         assert_eq!(l.dcommit(), 0);
         l.commit_bulk(s1[0], &[7u8; 4096]);
         assert_eq!(l.dcommit(), 64);
+    }
+
+    #[test]
+    fn batch_at_dbatch_max() {
+        let l = L::new_heap(0, 0);
+        let a = l.register().unwrap();
+        let ops = [op(1, DBATCH_MAX * LINE)];
+        let mut s = [0; 1];
+        l.append(&ops, &mut s, &a, nop).unwrap();
+        l.append(&ops, &mut s, &a, nop).unwrap();
+        assert_eq!(s[0], DBATCH_MAX);
+        assert_eq!(l.dtail(), 2 * DBATCH_MAX);
+        let r = l.append(&ops, &mut s, &a, nop);
+        assert_eq!(r, Err(AppendError::NoDataSpace(0)));
+        l.commit_bulk(0, &vec![1u8; DBATCH_MAX * LINE]);
+        l.set_dltail(&a, DBATCH_MAX);
+        l.append(&ops, &mut s, &a, nop).unwrap();
+        assert_eq!(s[0], 2 * DBATCH_MAX);
+        assert_eq!(l.dhead(), DBATCH_MAX);
     }
 
     #[test]
@@ -737,6 +822,8 @@ mod tests {
                 Ok(_) => {
                     appended += 1;
                     l.exec(&a, &mut |_o, _m| {});
+                    l.set_dltail(&a, l.dtail());
+                    l.commit_bulk(s[0], &[0u8; 64]);
                 }
                 Err(e) => {
                     assert_eq!(e, AppendError::NoLogSpace(1));
