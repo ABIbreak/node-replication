@@ -282,6 +282,17 @@ where
         self.replicas[tkn.rid].execute(&self.log, op, tkn.rtkn)
     }
 
+    pub fn tick(&self, replica_id: ReplicaId) {
+        let _aff = self.affinity_mngr.switch(replica_id);
+        self.replicas[replica_id].tick(&self.log);
+    }
+
+    pub fn tick_all(&self) {
+        for rid in 0..self.replicas.len() {
+            self.tick(rid);
+        }
+    }
+
     #[cfg(feature = "async")]
     pub async fn async_execute_mut<'a>(
         &'a self,

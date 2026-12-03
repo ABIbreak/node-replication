@@ -248,11 +248,14 @@ where
         }
     }
 
-    #[inline(always)]
-    pub(crate) fn try_sync(&self, slog: &Log<<D as Dispatch>::WriteOperation>) {
+    pub fn try_sync(&self, slog: &Log<<D as Dispatch>::WriteOperation>) {
         if let Some(_combiner_lock) = self.acquire_combiner_lock() {
             self.exec(slog);
         }
+    }
+
+    pub fn tick(&self, slog: &Log<<D as Dispatch>::WriteOperation>) {
+        self.try_sync(slog);
     }
 
     #[inline(always)]
