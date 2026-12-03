@@ -1,73 +1,34 @@
 // Copyright © 2019-2022 VMware, Inc. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
-//! Node-Replication (NR) creates linearizable NUMA-aware concurrent data
-//! structures from black-box sequential data structures.
-//!
-//! NR replicates the sequential data structure on each NUMA node and uses an
-//! operation log to maintain consistency between the replicas. Each replica
-//! benefits from read concurrency using a readers-writer lock and from write
-//! concurrency using a technique called flat combining. In a nutshell, flat
-//! combining batches operations from multiple threads to be executed by a
-//! single thread (the combiner). This thread also appends the batched
-//! operations to the log; other replicas read the log to update their internal
-//! states with the new operations.
-//!
-//! # How does it work
-//! To replicate a single-threaded data structure, one needs to implement the
-//! [`Dispatch`] trait for it. The following snippet implements [`Dispatch`] for
-//! `HashMap` as an example. The full example (using [`NodeReplicated`] and
-//! [`Dispatch`] can be found in the
-//! [examples](https://github.com/vmware/node-replication/tree/master/nr/examples/hashmap.rs)
-//! folder.
-//!
 //! ```
 //! #![feature(generic_associated_types)]
-//! use node_replication::bulk_nr::Dispatch;
-//! use std::collections::HashMap;
+//! use core::num::NonZeroUsize;
+//! use node_replication::bulk_nr::{Dispatch, Log, NodeReplicated};
 //!
-//! /// The node-replicated hashmap uses a std hashmap internally.
-//! pub struct NrHashMap {
-//!    storage: HashMap<u64, u64>,
+//! #[derive(Default)]
+//! struct Counter(u64);
+//!
+//! impl Dispatch for Counter {
+//!     type ReadOperation<'rop> = ();
+//!     type WriteOperation = u64;
+//!     type Response = u64;
+//!
+//!     fn dispatch(&self, _op: ()) -> u64 {
+//!         self.0
+//!     }
+//!     fn dispatch_mut(&mut self, op: u64) -> u64 {
+//!         self.0 += op;
+//!         self.0
+//!     }
 //! }
 //!
-//! /// We support a mutable put operation on the hashmap.
-//! #[derive(Debug, PartialEq, Clone, Copy)]
-//! pub enum Modify {
-//!    Put(u64, u64),
-//! }
-//!
-//! /// We support an immutable read operation to lookup a key from the hashmap.
-//! #[derive(Debug, PartialEq, Clone)]
-//! pub enum Access {
-//!    Get(u64),
-//! }
-//!
-//! /// The Dispatch traits executes `ReadOperation` (our Access enum)
-//! /// and `WriteOperation` (our Modify enum) against the replicated
-//! /// data-structure.
-//! impl Dispatch for NrHashMap {
-//!    type ReadOperation<'rop> = Access;
-//!    type WriteOperation = Modify;
-//!    type Response = Option<u64>;
-//!
-//!    /// The `dispatch` function applies the immutable operations.
-//!    fn dispatch<'rop>(&self, op: Self::ReadOperation<'rop>) -> Self::Response {
-//!        match op {
-//!            Access::Get(key) => self.storage.get(&key).map(|v| *v),
-//!        }
-//!    }
-//!
-//!    /// The `dispatch_mut` function applies the mutable operations.
-//!    fn dispatch_mut(
-//!        &mut self,
-//!        op: Self::WriteOperation,
-//!    ) -> Self::Response {
-//!        match op {
-//!            Modify::Put(key, value) => self.storage.insert(key, value),
-//!        }
-//!    }
-//! }
+//! let log = Log::<u64>::new_heap(0);
+//! let one = NonZeroUsize::new(1).unwrap();
+//! let nr = NodeReplicated::<Counter>::new(one, |_| 0, log).unwrap();
+//! let t = nr.register(0).unwrap();
+//! assert_eq!(nr.execute_mut(5, t), 5);
+//! assert_eq!(nr.execute((), t), 5);
 //! ```
 
 use alloc::boxed::Box;
@@ -91,7 +52,7 @@ pub mod rwlock;
 #[path = "loom_rwlock.rs"]
 pub mod rwlock;
 
-pub use log::{Log, MAX_REPLICAS_PER_LOG};
+pub use log::{Log, LogInner, OpEntry, MAX_REPLICAS_PER_LOG};
 pub use replica::{CombinerLock, Replica, ReplicaId, ReplicaToken};
 
 pub trait Dispatch {
@@ -171,6 +132,7 @@ impl<'f> Drop for AffinityToken<'f> {
 #[derive(Debug)]
 pub enum NodeReplicatedError {
     OutOfMemory,
+    NoReplicaSlot,
 }
 
 impl From<core::alloc::AllocError> for NodeReplicatedError {
@@ -195,61 +157,33 @@ impl<D> NodeReplicated<D>
 where
     D: Default + Dispatch + Sized + Sync,
 {
-    pub fn new(
+    pub fn new<F>(
         num_replicas: NonZeroUsize,
-        chg_mem_affinity: impl Fn(AffinityChange) -> usize + Send + Sync + 'static,
-    ) -> Result<Self, NodeReplicatedError> {
-        Self::with_log_size(
-            num_replicas,
-            chg_mem_affinity,
-            log::DEFAULT_LOG_BYTES,
-        )
-    }
-
-    pub fn with_log_size(
-        num_replicas: NonZeroUsize,
-        chg_mem_affinity: impl Fn(AffinityChange) -> usize + Send + Sync + 'static,
-        log_size: usize,
-    ) -> Result<Self, NodeReplicatedError> {
-        assert!(num_replicas.get() < MAX_REPLICAS_PER_LOG);
+        chg_mem_affinity: F,
+        log: Log<D::WriteOperation>,
+    ) -> Result<Self, NodeReplicatedError>
+    where
+        F: Fn(AffinityChange) -> usize + Send + Sync + 'static,
+    {
+        assert!(num_replicas.get() <= MAX_REPLICAS_PER_LOG);
         let affinity_mngr =
             AffinityManager::new(Box::try_new(chg_mem_affinity)?);
-        let log = Log::new_with_bytes(log_size, ());
-
         let mut replicas = Vec::new();
         replicas.try_reserve(num_replicas.get())?;
-
         for replica_id in 0..num_replicas.get() {
-            let log_token = log
-                .register()
-                .expect("Succeeds (num_replicas < MAX_REPLICAS_PER_LOG)");
-
+            let tkn =
+                log.register().ok_or(NodeReplicatedError::NoReplicaSlot)?;
             let r = {
-                let _aff_tkn = affinity_mngr.switch(replica_id);
-                Box::try_new(Replica::new(log_token))?
+                let _aff = affinity_mngr.switch(replica_id);
+                Box::try_new(Replica::new(tkn))?
             };
-
             replicas.push(r);
         }
-
         Ok(NodeReplicated {
-            replicas,
             log,
+            replicas,
             affinity_mngr,
         })
-    }
-}
-
-impl<D> NodeReplicated<D>
-where
-    D: Clone + Dispatch + Sized + Sync,
-{
-    pub fn with_data(
-        _num_replicas: NonZeroUsize,
-        _chg_mem_affinity: impl Fn(AffinityChange) -> usize + Send + Sync + 'static,
-        _ds: D,
-    ) -> Result<Self, NodeReplicatedError> {
-        unimplemented!("complete me")
     }
 }
 
@@ -332,7 +266,8 @@ mod test {
         use futures::executor::block_on;
 
         let replicas = NonZeroUsize::new(1).unwrap();
-        let async_ds = NodeReplicated::<Data>::new(replicas, |_ac| 0)
+        let log = Log::new_heap(0);
+        let async_ds = NodeReplicated::<Data>::new(replicas, |_ac| 0, log)
             .expect("Can't create Ds");
         let ttkn = async_ds.register(0).expect("Unable to register with log");
 

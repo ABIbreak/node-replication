@@ -444,8 +444,7 @@ pub(crate) mod test {
 
     #[test]
     fn test_replica_create() {
-        let slog =
-            Log::<<Data as Dispatch>::WriteOperation>::new_with_bytes(1024, ());
+        let slog = Log::<u64>::new_heap(0);
         let lt = slog.register().unwrap();
         let repl = Replica::<Data>::new(lt);
         assert_eq!(repl.combiner.load(Ordering::SeqCst), 0);
@@ -467,8 +466,7 @@ pub(crate) mod test {
 
     #[test]
     fn test_replica_register() {
-        let slog =
-            Log::<<Data as Dispatch>::WriteOperation>::new_with_bytes(1024, ());
+        let slog = Log::<u64>::new_heap(0);
         let lt = slog.register().unwrap();
         let repl = Replica::<Data>::new(lt);
         assert_eq!(repl.register(), Some(ReplicaToken(1)));
@@ -480,8 +478,7 @@ pub(crate) mod test {
 
     #[test]
     fn test_replica_register_none() {
-        let slog =
-            Log::<<Data as Dispatch>::WriteOperation>::new_with_bytes(1024, ());
+        let slog = Log::<u64>::new_heap(0);
         let lt = slog.register().unwrap();
         let repl = Replica::<Data>::new(lt);
         repl.next
@@ -491,8 +488,7 @@ pub(crate) mod test {
 
     #[test]
     fn test_replica_make_pending() {
-        let slog =
-            Log::<<Data as Dispatch>::WriteOperation>::new_with_bytes(1024, ());
+        let slog = Log::<u64>::new_heap(0);
         let lt = slog.register().unwrap();
         let repl = Replica::<Data>::new(lt);
         let mut o = vec![];
@@ -506,8 +502,7 @@ pub(crate) mod test {
 
     #[test]
     fn test_replica_make_pending_false() {
-        let slog =
-            Log::<<Data as Dispatch>::WriteOperation>::new_with_bytes(1024, ());
+        let slog = Log::<u64>::new_heap(0);
         let lt = slog.register().unwrap();
         let repl = Replica::<Data>::new(lt);
         for _i in 0..Context::<u64, Result<u64, ()>>::batch_size() {
@@ -519,7 +514,7 @@ pub(crate) mod test {
 
     #[test]
     fn test_replica_try_combine() {
-        let slog = Log::<<Data as Dispatch>::WriteOperation>::default();
+        let slog = Log::<u64>::new_heap(0);
         let lt = slog.register().unwrap();
         let repl = Replica::<Data>::new(lt);
         let _idx = repl.register();
@@ -534,7 +529,7 @@ pub(crate) mod test {
 
     #[test]
     fn test_replica_try_combine_pending() {
-        let slog = Log::<<Data as Dispatch>::WriteOperation>::default();
+        let slog = Log::<u64>::new_heap(0);
         let lt = slog.register().unwrap();
         let repl = Replica::<Data>::new(lt);
 
@@ -548,8 +543,7 @@ pub(crate) mod test {
 
     #[test]
     fn test_replica_try_combine_fail() {
-        let slog =
-            Log::<<Data as Dispatch>::WriteOperation>::new_with_bytes(1024, ());
+        let slog = Log::<u64>::new_heap(0);
         let lt = slog.register().unwrap();
         let repl = Replica::<Data>::new(lt);
 
@@ -564,7 +558,7 @@ pub(crate) mod test {
 
     #[test]
     fn test_replica_execute_combine() {
-        let slog = Log::<<Data as Dispatch>::WriteOperation>::default();
+        let slog = Log::<u64>::new_heap(0);
         let lt = slog.register().unwrap();
         let repl = Replica::<Data>::new(lt);
         let idx = repl.register().unwrap();
@@ -575,7 +569,7 @@ pub(crate) mod test {
 
     #[test]
     fn test_replica_get_response() {
-        let slog = Log::<<Data as Dispatch>::WriteOperation>::default();
+        let slog = Log::<u64>::new_heap(0);
         let lt = slog.register().unwrap();
         let repl = Replica::<Data>::new(lt);
         let _idx = repl.register();
@@ -587,7 +581,7 @@ pub(crate) mod test {
 
     #[test]
     fn test_replica_execute() {
-        let slog = Log::<<Data as Dispatch>::WriteOperation>::default();
+        let slog = Log::<u64>::new_heap(0);
         let lt = slog.register().unwrap();
         let repl = Replica::<Data>::new(lt);
         let idx = repl.register().expect("Failed to register with replica.");
@@ -598,7 +592,7 @@ pub(crate) mod test {
 
     #[test]
     fn test_replica_execute_not_synced() {
-        let slog = Log::<<Data as Dispatch>::WriteOperation>::default();
+        let slog = Log::<u64>::new_heap(0);
         let lt = slog.register().unwrap();
         let repl = Replica::<Data>::new(lt);
 
