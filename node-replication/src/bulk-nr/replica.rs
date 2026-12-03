@@ -53,9 +53,9 @@ where
     /// should "poke" replicas which are behind using [`Replica::sync`].
     ///
     /// After poking a replica, the system should resume the original operation
-    /// on the current replica using the already acquired (and returned, as part
-    /// of this error) [`CombinerLock`] of our local replica. A client is
-    /// supposed to call [`Replica::execute_locked`] or
+    /// on the current replica using the already acquired (and returned, as
+    /// part of this error) [`CombinerLock`] of our local replica. A client
+    /// is supposed to call [`Replica::execute_locked`] or
     /// [`Replica::execute_mut_locked`] with the combiner lock.
     NoLogSpace(ReplicaId, CombinerLock<'r, D>),
 
@@ -70,7 +70,8 @@ where
     /// [`Replica::sync`].
     ///
     /// If we get this error during [`Replica::execute_mut`] it means that the
-    /// system did manage to execute the operations since GC happens afterwards.
+    /// system did manage to execute the operations since GC happens
+    /// afterwards.
     GcFailed(ReplicaId),
 }
 
@@ -133,12 +134,14 @@ where
     next: CachePadded<AtomicUsize>,
 
     /// List of per-thread contexts. Threads buffer write operations here when
-    /// they cannot perform flat combining (because another thread might already
-    /// be doing so).
+    /// they cannot perform flat combining (because another thread might
+    /// already be doing so).
     ///
     /// The vector is initialized with [`MAX_THREADS_PER_REPLICA`] [`Context`]
     /// elements.
-    contexts: Vec<Context<<D as Dispatch>::WriteOperation, <D as Dispatch>::Response>>,
+    contexts: Vec<
+        Context<<D as Dispatch>::WriteOperation, <D as Dispatch>::Response>,
+    >,
 
     /// A buffer of operations for flat combining.
     ///
@@ -157,9 +160,9 @@ where
     /// thread context.
     result: RefCell<Vec<<D as Dispatch>::Response>>,
 
-    /// The underlying data structure. This is shared among all threads that are
-    /// registered with this replica. Each replica maintains its own copy of
-    /// `data`.
+    /// The underlying data structure. This is shared among all threads that
+    /// are registered with this replica. Each replica maintains its own
+    /// copy of `data`.
     data: CachePadded<RwLock<D>>,
 }
 
@@ -241,11 +244,11 @@ where
     }
 }
 
-/// The CombinerLock object indicates that we succesfully hold the combiner lock of the
-/// [`Replica`].
+/// The CombinerLock object indicates that we succesfully hold the combiner lock
+/// of the [`Replica`].
 ///
-/// The atomic `combiner` field is set to the [`crate::replica::ThreadIdx`] of the owner. On `drop` we have
-/// to reset it to 0.
+/// The atomic `combiner` field is set to the [`crate::replica::ThreadIdx`] of
+/// the owner. On `drop` we have to reset it to 0.
 pub struct CombinerLock<'a, D>
 where
     D: Sized + Dispatch + Sync,
@@ -260,8 +263,9 @@ where
     /// Inidcates we're holding the CombinerLock.
     ///
     /// # Safety
-    /// This should basically only ever be called in [`Replica::acquire_combiner_lock()`]
-    /// if the compare exchange succeeds.
+    /// This should basically only ever be called in
+    /// [`Replica::acquire_combiner_lock()`] if the compare exchange
+    /// succeeds.
     unsafe fn new(replica: &'a Replica<D>) -> Self {
         Self { replica }
     }
@@ -322,27 +326,21 @@ where
             combiner: CachePadded::new(AtomicUsize::new(0)),
             next: CachePadded::new(AtomicUsize::new(1)),
             contexts,
-            buffer:
-                RefCell::new(
-                    Vec::with_capacity(
-                        MAX_THREADS_PER_REPLICA
-                            * Context::<
-                                <D as Dispatch>::WriteOperation,
-                                <D as Dispatch>::Response,
-                            >::batch_size(),
-                    ),
-                ),
+            buffer: RefCell::new(Vec::with_capacity(
+                MAX_THREADS_PER_REPLICA
+                    * Context::<
+                        <D as Dispatch>::WriteOperation,
+                        <D as Dispatch>::Response,
+                    >::batch_size(),
+            )),
             inflight: RefCell::new([0; MAX_THREADS_PER_REPLICA]),
-            result:
-                RefCell::new(
-                    Vec::with_capacity(
-                        MAX_THREADS_PER_REPLICA
-                            * Context::<
-                                <D as Dispatch>::WriteOperation,
-                                <D as Dispatch>::Response,
-                            >::batch_size(),
-                    ),
-                ),
+            result: RefCell::new(Vec::with_capacity(
+                MAX_THREADS_PER_REPLICA
+                    * Context::<
+                        <D as Dispatch>::WriteOperation,
+                        <D as Dispatch>::Response,
+                    >::batch_size(),
+            )),
             data: CachePadded::new(RwLock::<D>::new(d)),
         }
     }
@@ -397,7 +395,8 @@ where
     /// let thrtkn = replica.register().expect("Failed to register with replica.");
     /// ```
     pub fn register(&self) -> Option<ReplicaToken> {
-        // Loop until we either run out of identifiers or we manage to increment `next`.
+        // Loop until we either run out of identifiers or we manage to increment
+        // `next`.
         loop {
             let idx = self.next.load(Ordering::SeqCst);
 
@@ -405,10 +404,12 @@ where
                 return None;
             };
 
-            if self
-                .next
-                .compare_exchange_weak(idx, idx + 1, Ordering::SeqCst, Ordering::SeqCst)
-                != Ok(idx)
+            if self.next.compare_exchange_weak(
+                idx,
+                idx + 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) != Ok(idx)
             {
                 continue;
             };
@@ -422,9 +423,9 @@ where
     ///
     /// # Arguments
     /// - `slog`: Is a reference to the shared log. It is a bug to supply a log
-    ///    reference that does not match the log-token supplied to the
-    ///    constructor of the Replica. Ideally, this is runtime checked and
-    ///    panics in the future.
+    ///   reference that does not match the log-token supplied to the
+    ///   constructor of the Replica. Ideally, this is runtime checked and
+    ///   panics in the future.
     /// - `op`: The operation we want to execute.
     /// - `idx`: Is the identifier for the thread performing the execute
     ///   operation obtained from [`Replica::register`].
@@ -484,7 +485,8 @@ where
         op: <D as Dispatch>::WriteOperation,
         idx: ReplicaToken,
     ) -> Result<<D as Dispatch>::Response, ReplicaError<D>> {
-        // Enqueue the operation onto the thread local batch and then try to flat combine.
+        // Enqueue the operation onto the thread local batch and then try to
+        // flat combine.
         while !self.make_pending(op.clone(), idx.tid()) {
             #[cfg(loom)]
             loom::thread::yield_now();
@@ -503,8 +505,9 @@ where
     /// of the error.
     ///
     /// Before calling, the client should have ensured that progress was made on
-    /// the replica that was reported as stuck. Study [`crate::nr::NodeReplicated`]
-    /// for an example on how to use this method.
+    /// the replica that was reported as stuck. Study
+    /// [`crate::nr::NodeReplicated`] for an example on how to use this
+    /// method.
     pub fn execute_mut_locked<'lock>(
         &'lock self,
         slog: &Log<<D as Dispatch>::WriteOperation>,
@@ -512,7 +515,8 @@ where
         idx: ReplicaToken,
         combiner_lock: CombinerLock<'lock, D>,
     ) -> Result<<D as Dispatch>::Response, ReplicaError<D>> {
-        // Enqueue the operation onto the thread local batch and then try to flat combine.
+        // Enqueue the operation onto the thread local batch and then try to
+        // flat combine.
         self.combine(slog, combiner_lock)?;
         self.get_response(slog, idx.tid())
     }
@@ -522,9 +526,9 @@ where
     ///
     /// # Arguments
     /// - `slog`: Is a reference to the shared log. It is a bug to supply a log
-    ///    reference that does not match the log-token supplied to the
-    ///    constructor of the Replica. Ideally, this is runtime checked and
-    ///    panics in the future.
+    ///   reference that does not match the log-token supplied to the
+    ///   constructor of the Replica. Ideally, this is runtime checked and
+    ///   panics in the future.
     /// - `op`: The operation we want to execute.
     /// - `idx`: Is the identifier for the thread performing the execute
     ///   operation obtained from [`Replica::register`].
@@ -590,10 +594,13 @@ where
         slog: &Log<<D as Dispatch>::WriteOperation>,
         op: <D as Dispatch>::ReadOperation<'rop>,
         idx: ReplicaToken,
-    ) -> Result<<D as Dispatch>::Response, (ReplicaError<D>, <D as Dispatch>::ReadOperation<'rop>)>
-    {
+    ) -> Result<
+        <D as Dispatch>::Response,
+        (ReplicaError<D>, <D as Dispatch>::ReadOperation<'rop>),
+    > {
         // We can perform the read only if our replica is synced up against
-        // the shared log. If it isn't, then try to combine until it is synced up.
+        // the shared log. If it isn't, then try to combine until it is synced
+        // up.
         let ctail = slog.get_ctail();
         while !slog.is_replica_synced_for_reads(&self.log_tkn, ctail) {
             if let Err(e) = self.try_combine(slog) {
@@ -615,18 +622,22 @@ where
     /// as part of the error.
     ///
     /// Before calling, the client should have ensured that progress was made on
-    /// the replica that was reported as stuck. Study [`crate::nr::NodeReplicated`]
-    /// for an example on how to use this method.
+    /// the replica that was reported as stuck. Study
+    /// [`crate::nr::NodeReplicated`] for an example on how to use this
+    /// method.
     pub fn execute_locked<'rop, 'lock>(
         &'lock self,
         slog: &Log<<D as Dispatch>::WriteOperation>,
         op: <D as Dispatch>::ReadOperation<'rop>,
         idx: ReplicaToken,
         combiner_lock: CombinerLock<'lock, D>,
-    ) -> Result<<D as Dispatch>::Response, (ReplicaError<D>, <D as Dispatch>::ReadOperation<'rop>)>
-    {
+    ) -> Result<
+        <D as Dispatch>::Response,
+        (ReplicaError<D>, <D as Dispatch>::ReadOperation<'rop>),
+    > {
         // We can perform the read only if our replica is synced up against
-        // the shared log. If it isn't, then try to combine until it is synced up.
+        // the shared log. If it isn't, then try to combine until it is synced
+        // up.
         let ctail = slog.get_ctail();
         if !slog.is_replica_synced_for_reads(&self.log_tkn, ctail) {
             if let Err(e) = self.combine(slog, combiner_lock) {
@@ -662,8 +673,9 @@ where
         let mut iter = 0;
         let interval = if cfg!(loom) { 1 } else { 1 << 29 };
 
-        // Keep trying to retrieve a response from the thread context. After trying `interval`
-        // times with no luck, try to perform flat combining to make some progress.
+        // Keep trying to retrieve a response from the thread context. After
+        // trying `interval` times with no luck, try to perform flat
+        // combining to make some progress.
         loop {
             let r = self.contexts[idx - 1].res();
             if let Some(resp) = r {
@@ -682,17 +694,23 @@ where
         }
     }
 
-    /// Executes a passed in closure against the replica's underlying data structure.
-    /// Useful for unit testing; can be used to verify certain properties of the data
-    /// structure after issuing a bunch of operations against it.
+    /// Executes a passed in closure against the replica's underlying data
+    /// structure. Useful for unit testing; can be used to verify certain
+    /// properties of the data structure after issuing a bunch of operations
+    /// against it.
     ///
     /// # Note
-    /// There is no need for a regular client to ever call this function. Only use for
-    /// testing.
+    /// There is no need for a regular client to ever call this function. Only
+    /// use for testing.
     #[doc(hidden)]
-    pub fn verify<F: FnMut(&D)>(&self, slog: &Log<<D as Dispatch>::WriteOperation>, mut v: F) {
-        // Acquire the combiner lock before attempting anything on the data structure.
-        // Use an idx greater than the maximum that can be allocated.
+    pub fn verify<F: FnMut(&D)>(
+        &self,
+        slog: &Log<<D as Dispatch>::WriteOperation>,
+        mut v: F,
+    ) {
+        // Acquire the combiner lock before attempting anything on the data
+        // structure. Use an idx greater than the maximum that can be
+        // allocated.
         while self.combiner.compare_exchange_weak(
             0,
             MAX_THREADS_PER_REPLICA + 2,
@@ -759,7 +777,8 @@ where
     pub(crate) fn try_sync(&self, slog: &Log<<D as Dispatch>::WriteOperation>) {
         // Try to become the combiner here. If this fails, then simply return.
         if let Some(_combiner_lock) = self.acquire_combiner_lock() {
-            // Successfully became the combiner; perform one round of flat combining.
+            // Successfully became the combiner; perform one round of flat
+            // combining.
             self.exec(slog);
         }
     }
@@ -767,15 +786,21 @@ where
     /// Enqueues an operation inside a thread local context. Returns a boolean
     /// indicating whether the operation was enqueued (true) or not (false).
     #[inline(always)]
-    fn make_pending(&self, op: <D as Dispatch>::WriteOperation, idx: usize) -> bool {
+    fn make_pending(
+        &self,
+        op: <D as Dispatch>::WriteOperation,
+        idx: usize,
+    ) -> bool {
         self.contexts[idx - 1].enqueue(op, ())
     }
 
-    // Try to become acquire the combiner lock here. If this fails, then return None.
+    // Try to become acquire the combiner lock here. If this fails, then return
+    // None.
     #[inline(always)]
     fn acquire_combiner_lock(&self) -> Option<CombinerLock<D>> {
-        // First, check if there already is a flat combiner. If there is no active flat combiner
-        // then try to acquire the combiner lock. If there is, then just return.
+        // First, check if there already is a flat combiner. If there is no
+        // active flat combiner then try to acquire the combiner lock.
+        // If there is, then just return.
         for _ in 0..4 {
             if self.combiner.load(Ordering::Relaxed) != 0 {
                 #[cfg(loom)]
@@ -784,10 +809,12 @@ where
             }
         }
 
-        if self
-            .combiner
-            .compare_exchange_weak(0, 1, Ordering::Acquire, Ordering::Acquire)
-            != Ok(0)
+        if self.combiner.compare_exchange_weak(
+            0,
+            1,
+            Ordering::Acquire,
+            Ordering::Acquire,
+        ) != Ok(0)
         {
             #[cfg(loom)]
             loom::thread::yield_now();
@@ -798,14 +825,16 @@ where
     }
 
     /// Appends an operation to the log and attempts to perform flat combining.
-    /// Accepts a thread `tid` as an argument. Required to acquire the combiner lock.
+    /// Accepts a thread `tid` as an argument. Required to acquire the combiner
+    /// lock.
     fn try_combine<'r>(
         &'r self,
         slog: &Log<<D as Dispatch>::WriteOperation>,
     ) -> Result<(), ReplicaError<D>> {
         // Try to become the combiner here. If this fails, then simply return.
         if let Some(combiner_lock) = self.acquire_combiner_lock() {
-            // Successfully became the combiner; perform one round of flat combining.
+            // Successfully became the combiner; perform one round of flat
+            // combining.
             self.combine(slog, combiner_lock)?;
             Ok(())
         } else {
@@ -832,7 +861,11 @@ where
     }
 
     #[inline(always)]
-    fn collect_thread_ops(&self, buffer: &mut Vec<D::WriteOperation>, operations: &mut [usize]) {
+    fn collect_thread_ops(
+        &self,
+        buffer: &mut Vec<D::WriteOperation>,
+        operations: &mut [usize],
+    ) {
         let num_registered_threads = self.next.load(Ordering::Relaxed);
 
         // Collect operations from each thread registered with this replica.
@@ -844,7 +877,8 @@ where
         }
     }
 
-    /// Performs one round of flat combining. Collects, appends and executes operations.
+    /// Performs one round of flat combining. Collects, appends and executes
+    /// operations.
     #[inline(always)]
     pub(crate) fn combine<'r>(
         &'r self,
@@ -860,8 +894,9 @@ where
 
         self.collect_thread_ops(&mut buffer, operations.as_mut_slice());
 
-        // Append all collected operations into the shared log. We pass a closure
-        // in here because operations on the log might need to be consumed for GC.
+        // Append all collected operations into the shared log. We pass a
+        // closure in here because operations on the log might need to
+        // be consumed for GC.
         let res = {
             let mut data = self.data.write(num_registered_threads);
             let f = |o: <D as Dispatch>::WriteOperation, mine: bool| {
@@ -936,11 +971,17 @@ pub(crate) mod test {
         type WriteOperation = u64;
         type Response = Result<u64, ()>;
 
-        fn dispatch<'rop>(&self, _op: Self::ReadOperation<'rop>) -> Self::Response {
+        fn dispatch<'rop>(
+            &self,
+            _op: Self::ReadOperation<'rop>,
+        ) -> Self::Response {
             Ok(self.junk)
         }
 
-        fn dispatch_mut(&mut self, _op: Self::WriteOperation) -> Self::Response {
+        fn dispatch_mut(
+            &mut self,
+            _op: Self::WriteOperation,
+        ) -> Self::Response {
             self.junk += 1;
             return Ok(107);
         }
@@ -949,7 +990,8 @@ pub(crate) mod test {
     // Tests whether we can construct a Replica given a log.
     #[test]
     fn test_replica_create() {
-        let slog = Log::<<Data as Dispatch>::WriteOperation>::new_with_bytes(1024, ());
+        let slog =
+            Log::<<Data as Dispatch>::WriteOperation>::new_with_bytes(1024, ());
         let lt = slog.register().unwrap();
         let repl = Replica::<Data>::new(lt);
         assert_eq!(repl.combiner.load(Ordering::SeqCst), 0);
@@ -957,12 +999,14 @@ pub(crate) mod test {
         assert_eq!(repl.contexts.len(), MAX_THREADS_PER_REPLICA);
         assert_eq!(
             repl.buffer.borrow().capacity(),
-            MAX_THREADS_PER_REPLICA * Context::<u64, Result<u64, ()>>::batch_size()
+            MAX_THREADS_PER_REPLICA
+                * Context::<u64, Result<u64, ()>>::batch_size()
         );
         assert_eq!(repl.inflight.borrow().len(), MAX_THREADS_PER_REPLICA);
         assert_eq!(
             repl.result.borrow().capacity(),
-            MAX_THREADS_PER_REPLICA * Context::<u64, Result<u64, ()>>::batch_size()
+            MAX_THREADS_PER_REPLICA
+                * Context::<u64, Result<u64, ()>>::batch_size()
         );
         assert_eq!(repl.data.read(0).junk, 0);
     }
@@ -970,7 +1014,8 @@ pub(crate) mod test {
     // Tests whether we can register with this replica and receive an idx.
     #[test]
     fn test_replica_register() {
-        let slog = Log::<<Data as Dispatch>::WriteOperation>::new_with_bytes(1024, ());
+        let slog =
+            Log::<<Data as Dispatch>::WriteOperation>::new_with_bytes(1024, ());
         let lt = slog.register().unwrap();
         let repl = Replica::<Data>::new(lt);
         assert_eq!(repl.register(), Some(ReplicaToken(1)));
@@ -980,10 +1025,12 @@ pub(crate) mod test {
         assert_eq!(repl.next.load(Ordering::SeqCst), 18);
     }
 
-    // Tests whether registering more than the maximum limit of threads per replica is disallowed.
+    // Tests whether registering more than the maximum limit of threads per
+    // replica is disallowed.
     #[test]
     fn test_replica_register_none() {
-        let slog = Log::<<Data as Dispatch>::WriteOperation>::new_with_bytes(1024, ());
+        let slog =
+            Log::<<Data as Dispatch>::WriteOperation>::new_with_bytes(1024, ());
         let lt = slog.register().unwrap();
         let repl = Replica::<Data>::new(lt);
         repl.next
@@ -991,10 +1038,12 @@ pub(crate) mod test {
         assert!(repl.register().is_none());
     }
 
-    // Tests that we can successfully allow operations to go pending on this replica.
+    // Tests that we can successfully allow operations to go pending on this
+    // replica.
     #[test]
     fn test_replica_make_pending() {
-        let slog = Log::<<Data as Dispatch>::WriteOperation>::new_with_bytes(1024, ());
+        let slog =
+            Log::<<Data as Dispatch>::WriteOperation>::new_with_bytes(1024, ());
         let lt = slog.register().unwrap();
         let repl = Replica::<Data>::new(lt);
         let mut o = vec![];
@@ -1006,10 +1055,12 @@ pub(crate) mod test {
         assert_eq!(o[0], 121);
     }
 
-    // Tests that we can't pend operations on a context that is already full of operations.
+    // Tests that we can't pend operations on a context that is already full of
+    // operations.
     #[test]
     fn test_replica_make_pending_false() {
-        let slog = Log::<<Data as Dispatch>::WriteOperation>::new_with_bytes(1024, ());
+        let slog =
+            Log::<<Data as Dispatch>::WriteOperation>::new_with_bytes(1024, ());
         let lt = slog.register().unwrap();
         let repl = Replica::<Data>::new(lt);
         for _i in 0..Context::<u64, Result<u64, ()>>::batch_size() {
@@ -1035,7 +1086,8 @@ pub(crate) mod test {
         assert_eq!(repl.contexts[0].res(), Some(Ok(107)));
     }
 
-    // Tests whether try_combine() also applies pending operations on other threads to the log.
+    // Tests whether try_combine() also applies pending operations on other
+    // threads to the log.
     #[test]
     fn test_replica_try_combine_pending() {
         let slog = Log::<<Data as Dispatch>::WriteOperation>::default();
@@ -1050,10 +1102,12 @@ pub(crate) mod test {
         assert_eq!(repl.contexts[7].res(), Some(Ok(107)));
     }
 
-    // Tests whether try_combine() fails if someone else is currently flat combining.
+    // Tests whether try_combine() fails if someone else is currently flat
+    // combining.
     #[test]
     fn test_replica_try_combine_fail() {
-        let slog = Log::<<Data as Dispatch>::WriteOperation>::new_with_bytes(1024, ());
+        let slog =
+            Log::<<Data as Dispatch>::WriteOperation>::new_with_bytes(1024, ());
         let lt = slog.register().unwrap();
         let repl = Replica::<Data>::new(lt);
 
@@ -1066,7 +1120,8 @@ pub(crate) mod test {
         assert_eq!(repl.contexts[0].res(), None);
     }
 
-    // Tests whether we can execute an operation against the log using execute_mut().
+    // Tests whether we can execute an operation against the log using
+    // execute_mut().
     #[test]
     fn test_replica_execute_combine() {
         let slog = Log::<<Data as Dispatch>::WriteOperation>::default();
@@ -1078,8 +1133,8 @@ pub(crate) mod test {
         assert_eq!(1, repl.data.read(0).junk);
     }
 
-    // Tests whether get_response() retrieves a response to an operation that was executed
-    // against a replica.
+    // Tests whether get_response() retrieves a response to an operation that
+    // was executed against a replica.
     #[test]
     fn test_replica_get_response() {
         let slog = Log::<<Data as Dispatch>::WriteOperation>::default();

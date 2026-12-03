@@ -30,7 +30,8 @@ const MAX_READER_THREADS: usize = MAX_THREADS_PER_REPLICA;
 const_assert!(MAX_READER_THREADS > 0);
 
 #[allow(clippy::declare_interior_mutable_const)]
-const RLOCK_DEFAULT: CachePadded<AtomicUsize> = CachePadded::new(AtomicUsize::new(0));
+const RLOCK_DEFAULT: CachePadded<AtomicUsize> =
+    CachePadded::new(AtomicUsize::new(0));
 
 /// A scalable reader-writer lock.
 ///
@@ -39,34 +40,38 @@ const RLOCK_DEFAULT: CachePadded<AtomicUsize> = CachePadded::new(AtomicUsize::ne
 ///
 /// `T` represents the underlying type protected by the lock.
 /// Calling `read()` returns a read-guard that can be used to safely read `T`.
-/// Calling `write()` returns a write-guard that can be used to safely mutate `T`.
+/// Calling `write()` returns a write-guard that can be used to safely mutate
+/// `T`.
 pub struct RwLock<T>
 where
     T: Sized + Sync,
 {
-    /// The writer lock. There can be at most one writer at any given point of time.
+    /// The writer lock. There can be at most one writer at any given point of
+    /// time.
     wlock: CachePadded<AtomicBool>,
 
-    /// Each reader use an individual lock to access the underlying data-structure.
+    /// Each reader use an individual lock to access the underlying
+    /// data-structure.
     rlock: [CachePadded<AtomicUsize>; MAX_READER_THREADS],
 
     /// The underlying data-structure.
     data: UnsafeCell<T>,
 }
 
-/// A read-guard that can be used to read the underlying data structure. Writes on
-/// the data structure will be blocked as long as one of these is lying around.
+/// A read-guard that can be used to read the underlying data structure. Writes
+/// on the data structure will be blocked as long as one of these is lying
+/// around.
 pub struct ReadGuard<'a, T: Sized + Sync + 'a> {
-    /// Id of the thread that acquired this guard. Required at drop time so that
-    /// we can release the appropriate read lock.
+    /// Id of the thread that acquired this guard. Required at drop time so
+    /// that we can release the appropriate read lock.
     tid: usize,
 
     /// A reference to the Rwlock wrapping the data-structure.
     lock: &'a RwLock<T>,
 }
 
-/// A write-guard that can be used to write to the underlying data structure. All
-/// reads will be blocked until this is dropped.
+/// A write-guard that can be used to write to the underlying data structure.
+/// All reads will be blocked until this is dropped.
 pub struct WriteGuard<'a, T: Sized + Sync + 'a> {
     /// A reference to the Rwlock wrapping the data-structure.
     lock: &'a RwLock<T>,
@@ -104,7 +109,8 @@ where
     /// Locks the underlying data-structure for writes. The caller can retrieve
     /// a mutable reference from the returned `WriteGuard`.
     ///
-    /// `n` is the number of active readers currently using this reader-writer lock.
+    /// `n` is the number of active readers currently using this reader-writer
+    /// lock.
     ///
     /// # Example
     ///
@@ -135,8 +141,9 @@ where
             }
         }
 
-        // Next, wait until all readers have released their locks. This condition
-        // evaluates to true if each reader lock is free (i.e equal to zero).
+        // Next, wait until all readers have released their locks. This
+        // condition evaluates to true if each reader lock is free (i.e
+        // equal to zero).
         while !self
             .rlock
             .iter()
@@ -149,8 +156,8 @@ where
         unsafe { WriteGuard::new(self) }
     }
 
-    /// Locks the underlying data-structure for reads. Allows multiple readers to acquire the lock.
-    /// Blocks until there aren't any active writers.
+    /// Locks the underlying data-structure for reads. Allows multiple readers
+    /// to acquire the lock. Blocks until there aren't any active writers.
     ///
     /// # Example
     ///
@@ -167,12 +174,15 @@ where
     ///     let r_guard = lock.read(MY_THREAD_ID);
     ///     assert_eq!(0, *r_guard);
     pub fn read(&self, tid: usize) -> ReadGuard<T> {
-        // We perform a small optimization. Before attempting to acquire a read lock, we issue
-        // naked reads to the write lock and wait until it is free. For that, we retrieve a
-        // raw pointer to the write lock over here.
+        // We perform a small optimization. Before attempting to acquire a read
+        // lock, we issue naked reads to the write lock and wait until
+        // it is free. For that, we retrieve a raw pointer to the write
+        // lock over here.
         let ptr = unsafe {
-            &*(&self.wlock as *const crossbeam_utils::CachePadded<core::sync::atomic::AtomicBool>
-                as *const bool)
+            &*(&self.wlock
+                as *const crossbeam_utils::CachePadded<
+                    core::sync::atomic::AtomicBool,
+                > as *const bool)
         };
 
         loop {
@@ -184,9 +194,10 @@ where
                 }
             }
 
-            // Next, acquire this thread's read lock and actually check if the write lock
-            // is free. If it is, then we're good to go because any new writers will now
-            // see this acquired read lock and block. If it isn't free, then we got unlucky;
+            // Next, acquire this thread's read lock and actually check if the
+            // write lock is free. If it is, then we're good to go
+            // because any new writers will now see this acquired
+            // read lock and block. If it isn't free, then we got unlucky;
             // release the read lock and retry.
             self.rlock[tid].fetch_add(1, Ordering::Acquire);
             if !self.wlock.load(Ordering::Relaxed) {
@@ -201,12 +212,16 @@ where
 
     /// Unlocks the write lock; invoked by the drop() method.
     pub(in super::rwlock) unsafe fn write_unlock(&self) {
-        match self
-            .wlock
-            .compare_exchange_weak(true, false, Ordering::Acquire, Ordering::Acquire)
-        {
+        match self.wlock.compare_exchange_weak(
+            true,
+            false,
+            Ordering::Acquire,
+            Ordering::Acquire,
+        ) {
             Ok(_) => (),
-            Err(_) => panic!("write_unlock() called without acquiring the write lock"),
+            Err(_) => {
+                panic!("write_unlock() called without acquiring the write lock")
+            }
         }
     }
 
@@ -220,7 +235,10 @@ where
 
 impl<'rwlock, T: Sized + Sync> ReadGuard<'rwlock, T> {
     /// Returns a read guard over a passed in reader-writer lock.
-    unsafe fn new(lock: &'rwlock RwLock<T>, tid: usize) -> ReadGuard<'rwlock, T> {
+    unsafe fn new(
+        lock: &'rwlock RwLock<T>,
+        tid: usize,
+    ) -> ReadGuard<'rwlock, T> {
         ReadGuard { tid, lock }
     }
 }
@@ -265,8 +283,9 @@ impl<T: Sized + Sync> DerefMut for WriteGuard<'_, T> {
     }
 }
 
-/// This `Drop` trait implements the unlock logic for a reader lock. Once the `ReadGuard`
-/// goes out of scope, the corresponding read lock is marked as released.
+/// This `Drop` trait implements the unlock logic for a reader lock. Once the
+/// `ReadGuard` goes out of scope, the corresponding read lock is marked as
+/// released.
 impl<T: Sized + Sync> Drop for ReadGuard<'_, T> {
     fn drop(&mut self) {
         unsafe {
@@ -276,8 +295,9 @@ impl<T: Sized + Sync> Drop for ReadGuard<'_, T> {
     }
 }
 
-/// This `Drop` trait implements the unlock logic for a writer lock. Once the `WriteGuard`
-/// goes out of scope, the corresponding write lock is marked as released.
+/// This `Drop` trait implements the unlock logic for a writer lock. Once the
+/// `WriteGuard` goes out of scope, the corresponding write lock is marked as
+/// released.
 impl<T: Sized + Sync> Drop for WriteGuard<'_, T> {
     fn drop(&mut self) {
         unsafe {
@@ -466,7 +486,8 @@ mod tests {
         }
     }
 
-    // Tests that write_unlock() panics if called without acquiring a write lock.
+    // Tests that write_unlock() panics if called without acquiring a write
+    // lock.
     #[test]
     #[should_panic]
     fn test_writer_unlock_without_lock() {

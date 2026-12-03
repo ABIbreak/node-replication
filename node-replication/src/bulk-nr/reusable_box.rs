@@ -63,7 +63,8 @@ impl<'a, T> ReusableBoxFuture<'a, T> {
     {
         // SAFETY: The pointer is not dangling.
         let self_layout = {
-            let dyn_future: &(dyn Future<Output = T> + Send) = unsafe { self.boxed.as_ref() };
+            let dyn_future: &(dyn Future<Output = T> + Send) =
+                unsafe { self.boxed.as_ref() };
             Layout::for_value(dyn_future)
         };
 
@@ -93,7 +94,8 @@ impl<'a, T> ReusableBoxFuture<'a, T> {
         ptr::drop_in_place(self.boxed.as_ptr());
 
         // Overwrite the future behind the pointer. This is safe because the
-        // allocation was allocated with the same size and alignment as the type F.
+        // allocation was allocated with the same size and alignment as the type
+        // F.
         let self_ptr: *mut F = self.boxed.as_ptr() as *mut F;
         ptr::write(self_ptr, future);
 
@@ -104,8 +106,8 @@ impl<'a, T> ReusableBoxFuture<'a, T> {
 
     /// Get a pinned reference to the underlying future.
     pub fn get_pin(&mut self) -> Pin<&mut (dyn Future<Output = T> + Send)> {
-        // SAFETY: The user of this box cannot move the box, and we do not move it
-        // either.
+        // SAFETY: The user of this box cannot move the box, and we do not move
+        // it either.
         unsafe { Pin::new_unchecked(self.boxed.as_mut()) }
     }
 

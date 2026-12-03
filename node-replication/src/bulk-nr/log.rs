@@ -4,11 +4,11 @@
 //! Contains the shared Log, in a nutshell it's a multi-producer, multi-consumer
 //! circular-buffer.
 
-#[cfg(feature = "scr")]
-pub use crate::log::{flush_cache_line, flush_object};
 pub use crate::log::LogToken;
 pub use crate::log::DEFAULT_LOG_BYTES;
 pub use crate::log::MAX_REPLICAS_PER_LOG;
+#[cfg(feature = "scr")]
+pub use crate::log::{flush_cache_line, flush_object};
 
 pub use crate::log::GC_FROM_HEAD;
 
