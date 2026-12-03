@@ -160,7 +160,7 @@ where
         op: <D as Dispatch>::WriteOperation,
         idx: ReplicaToken,
     ) -> <D as Dispatch>::Response {
-        while !self.make_pending(op.clone(), idx.tid()) {
+        while !self.make_pending(op, idx.tid()) {
             self.try_combine(slog);
             spin_loop();
             #[cfg(loom)]

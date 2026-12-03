@@ -32,7 +32,7 @@
 //! }
 //!
 //! /// We support a mutable put operation on the hashmap.
-//! #[derive(Debug, PartialEq, Clone)]
+//! #[derive(Debug, PartialEq, Clone, Copy)]
 //! pub enum Modify {
 //!    Put(u64, u64),
 //! }
@@ -100,7 +100,7 @@ pub trait Dispatch {
     #[cfg(feature = "async")]
     type ReadOperation<'a>: Sized + Send;
 
-    type WriteOperation: Sized + Clone + PartialEq + Send;
+    type WriteOperation: Sized + Copy + Send;
 
     type Response: Sized + Clone;
 
