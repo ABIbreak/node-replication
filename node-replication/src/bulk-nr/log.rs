@@ -1,9 +1,6 @@
 // Copyright © 2019-2022 VMware, Inc. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
-//! Contains the shared Log, in a nutshell it's a multi-producer, multi-consumer
-//! circular-buffer.
-
 pub use crate::log::LogToken;
 pub use crate::log::DEFAULT_LOG_BYTES;
 pub use crate::log::MAX_REPLICAS_PER_LOG;
