@@ -4,15 +4,15 @@
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::arch::x86_64::{_mm_mfence, _mm_sfence};
-use core::cell::Cell;
+use core::cell::{Cell, UnsafeCell};
 use core::mem::{size_of, ManuallyDrop};
 use core::ptr;
 #[cfg(not(loom))]
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crossbeam_utils::CachePadded;
 #[cfg(loom)]
-use loom::sync::atomic::{AtomicUsize, Ordering};
+use loom::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 pub use crate::log::LogToken;
 pub use crate::log::GC_FROM_HEAD;
@@ -20,11 +20,37 @@ pub use crate::log::MAX_REPLICAS_PER_LOG;
 pub use crate::log::WARN_THRESHOLD;
 pub use crate::log::{flush_cache_line, flush_object};
 
+pub const LINE: usize = 64;
+
+#[cfg(not(loom))]
+pub const DBATCH_MAX: usize = 16384;
+#[cfg(loom)]
+pub const DBATCH_MAX: usize = 4;
+
+pub const NIL: usize = usize::MAX;
+
+#[inline(always)]
+pub const fn lines_for(bytes: usize) -> usize {
+    (bytes + LINE - 1) / LINE
+}
+
 #[inline(always)]
 fn relax() {
     core::hint::spin_loop();
     #[cfg(loom)]
     loom::thread::yield_now();
+}
+
+#[repr(C, align(64))]
+pub struct CacheLine(UnsafeCell<[u8; LINE]>);
+
+unsafe impl Sync for CacheLine {}
+unsafe impl Send for CacheLine {}
+
+impl Default for CacheLine {
+    fn default() -> Self {
+        CacheLine(UnsafeCell::new([0; LINE]))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,6 +77,21 @@ impl<T: Copy> Default for Entry<T> {
 pub type OpEntry<W> = CachePadded<Cell<Entry<LogOp<W>>>>;
 
 #[repr(C)]
+pub struct QNode {
+    next: AtomicUsize,
+    locked: AtomicBool,
+}
+
+impl QNode {
+    fn new() -> Self {
+        QNode {
+            next: AtomicUsize::new(NIL),
+            locked: AtomicBool::new(false),
+        }
+    }
+}
+
+#[repr(C)]
 pub struct LogInner {
     pub(crate) head: CachePadded<AtomicUsize>,
     pub(crate) tail: CachePadded<AtomicUsize>,
@@ -58,6 +99,9 @@ pub struct LogInner {
     pub(crate) commit_tail: CachePadded<AtomicUsize>,
     pub(crate) ltails: [CachePadded<AtomicUsize>; MAX_REPLICAS_PER_LOG],
     pub(crate) next: CachePadded<AtomicUsize>,
+    mcs_tail: CachePadded<AtomicUsize>,
+    qnodes: [CachePadded<QNode>; MAX_REPLICAS_PER_LOG],
+    pub(crate) dtail: CachePadded<AtomicUsize>,
 }
 
 impl LogInner {
@@ -71,7 +115,47 @@ impl LogInner {
                 CachePadded::new(AtomicUsize::new(0))
             }),
             next: CachePadded::new(AtomicUsize::new(1)),
+            mcs_tail: CachePadded::new(AtomicUsize::new(NIL)),
+            qnodes: core::array::from_fn(|_| CachePadded::new(QNode::new())),
+            dtail: CachePadded::new(AtomicUsize::new(0)),
         }
+    }
+
+    #[doc(hidden)]
+    pub fn mcs_acquire(&self, me: usize) {
+        let q = &self.qnodes[me];
+        q.next.store(NIL, Ordering::Relaxed);
+        q.locked.store(true, Ordering::Relaxed);
+        let prev = self.mcs_tail.swap(me, Ordering::AcqRel);
+        if prev != NIL {
+            self.qnodes[prev].next.store(me, Ordering::Release);
+            while q.locked.load(Ordering::Acquire) {
+                relax();
+            }
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn mcs_release(&self, me: usize) {
+        let q = &self.qnodes[me];
+        let mut next = q.next.load(Ordering::Acquire);
+        if next == NIL {
+            if self
+                .mcs_tail
+                .compare_exchange(me, NIL, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return;
+            }
+            loop {
+                next = q.next.load(Ordering::Acquire);
+                if next != NIL {
+                    break;
+                }
+                relax();
+            }
+        }
+        self.qnodes[next].locked.store(false, Ordering::Release);
     }
 }
 
@@ -81,9 +165,15 @@ impl Default for LogInner {
     }
 }
 
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum AppendError {
+    NoLogSpace(usize),
+}
+
 pub struct Log<W: Copy> {
     inner: &'static LogInner,
     ops: ManuallyDrop<Box<[OpEntry<W>]>>,
+    data: ManuallyDrop<Box<[CacheLine]>>,
 }
 
 unsafe impl<W: Copy + Send> Send for Log<W> {}
@@ -91,7 +181,10 @@ unsafe impl<W: Copy + Send> Sync for Log<W> {}
 
 impl<W: Copy> core::fmt::Debug for Log<W> {
     fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
-        f.debug_struct("Log").field("ops", &self.ops.len()).finish()
+        f.debug_struct("Log")
+            .field("ops", &self.ops.len())
+            .field("data", &self.data.len())
+            .finish()
     }
 }
 
@@ -102,6 +195,10 @@ fn round_entries(n: usize, min: usize) -> usize {
 impl<W: Copy> Log<W> {
     pub const fn min_ops() -> usize {
         2 * GC_FROM_HEAD
+    }
+
+    pub const fn min_data() -> usize {
+        2 * DBATCH_MAX
     }
 
     pub const fn entry_size() -> usize {
@@ -116,14 +213,22 @@ impl<W: Copy> Log<W> {
         n * size_of::<OpEntry<W>>()
     }
 
-    pub fn new_heap(ops_entries: usize) -> Self {
+    pub const fn data_bytes(n: usize) -> usize {
+        n * LINE
+    }
+
+    pub fn new_heap(ops_entries: usize, data_lines: usize) -> Self {
         let n = round_entries(ops_entries, Self::min_ops());
+        let d = round_entries(data_lines, Self::min_data());
         let mut ops = Vec::with_capacity(n);
         ops.resize_with(n, || CachePadded::new(Cell::new(Entry::default())));
+        let mut data = Vec::with_capacity(d);
+        data.resize_with(d, CacheLine::default);
         let inner: &'static LogInner = Box::leak(Box::new(LogInner::new()));
         Log {
             inner,
             ops: ManuallyDrop::new(ops.into_boxed_slice()),
+            data: ManuallyDrop::new(data.into_boxed_slice()),
         }
     }
 
@@ -134,6 +239,10 @@ impl<W: Copy> Log<W> {
 
     pub fn ops_len(&self) -> usize {
         self.ops.len()
+    }
+
+    pub fn data_len(&self) -> usize {
+        self.data.len()
     }
 
     #[inline(always)]
@@ -183,6 +292,10 @@ impl<W: Copy> Log<W> {
         self.inner.ltails[r].load(Ordering::Acquire)
     }
 
+    pub fn dtail(&self) -> usize {
+        self.inner.dtail.load(Ordering::Acquire)
+    }
+
     pub(crate) fn find_min_tail(&self) -> (usize, usize) {
         let n = self.registered();
         let mut best = (0, usize::MAX);
@@ -217,53 +330,56 @@ impl<W: Copy> Log<W> {
     pub fn append<F: FnMut(LogOp<W>, bool)>(
         &self,
         ops: &[LogOp<W>],
+        starts: &mut [usize],
         idx: &LogToken,
         mut s: F,
-    ) -> Result<Option<usize>, usize> {
+    ) -> Result<Option<usize>, AppendError> {
         let nops = ops.len();
         if nops == 0 {
             return Ok(None);
         }
         assert!(nops <= GC_FROM_HEAD);
+        assert!(starts.len() >= nops);
+        let need: usize = ops.iter().map(|o| lines_for(o.bytes)).sum();
+        assert!(need <= DBATCH_MAX);
+        let me = idx.0 - 1;
         let len = self.ops.len();
         let mut waitgc = 1;
 
         loop {
+            self.inner.mcs_acquire(me);
             let tail = self.inner.tail.load(Ordering::Acquire);
             let head = self.inner.head.load(Ordering::Acquire);
 
             if tail > head + len - GC_FROM_HEAD {
+                self.inner.mcs_release(me);
                 if waitgc % WARN_THRESHOLD == 0 {
                     let (r, _) = self.find_min_tail();
                     warn!(
                         "append(ops.len()={}, {}) waits for gc on {}",
                         nops, idx.0, r
                     );
-                    return Err(r);
+                    return Err(AppendError::NoLogSpace(r));
                 }
                 waitgc += 1;
                 self.exec(idx, &mut s);
-                self.advance_head(idx, &mut s)?;
+                if let Err(r) = self.advance_head(idx, &mut s) {
+                    return Err(AppendError::NoLogSpace(r));
+                }
                 relax();
                 continue;
             }
 
+            let dtail = self.inner.dtail.load(Ordering::Acquire);
             let advance = tail + nops > head + len - GC_FROM_HEAD;
-            if self
-                .inner
-                .tail
-                .compare_exchange_weak(
-                    tail,
-                    tail + nops,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                )
-                .is_err()
-            {
-                continue;
-            }
+            self.inner.tail.store(tail + nops, Ordering::Release);
+            self.inner.dtail.store(dtail + need, Ordering::Release);
+            self.inner.mcs_release(me);
 
+            let mut cursor = dtail;
             for (i, op) in ops.iter().enumerate() {
+                starts[i] = cursor;
+                cursor += lines_for(op.bytes);
                 let e = self.ops[self.index(tail + i)].as_ptr();
                 unsafe {
                     ptr::write(
@@ -374,7 +490,9 @@ impl<W: Copy> Log<W> {
         for c in [&i.head, &i.tail, &i.ctail, &i.commit_tail] {
             c.store(0, Ordering::SeqCst);
         }
+        i.dtail.store(0, Ordering::SeqCst);
         i.next.store(1, Ordering::SeqCst);
+        i.mcs_tail.store(NIL, Ordering::SeqCst);
         for r in 0..MAX_REPLICAS_PER_LOG {
             i.ltails[r].store(0, Ordering::SeqCst);
         }
@@ -389,6 +507,8 @@ mod tests {
     extern crate std;
 
     use super::*;
+    use std::sync::Arc;
+    use std::vec;
     use std::vec::Vec;
 
     type L = Log<u64>;
@@ -402,37 +522,90 @@ mod tests {
     #[test]
     fn entry_is_cache_padded() {
         assert_eq!(L::entry_size() % 128, 0);
+        assert_eq!(size_of::<CacheLine>(), 64);
     }
 
     #[test]
-    fn append_publishes_in_order() {
-        let l = L::new_heap(0);
+    fn append_assigns_line_starts() {
+        let l = L::new_heap(0, 0);
         let t = l.register().unwrap();
-        let ops = [op(1, 0), op(2, 100), op(3, 0)];
-        assert!(l.append(&ops, &t, nop).is_ok());
-        assert_eq!(l.tail(), 3);
-        assert_eq!(l.commit_tail(), 3);
-        let mut seen = Vec::new();
-        l.exec(&t, &mut |o, m| seen.push((o, m)));
-        assert_eq!(seen, [(ops[0], true), (ops[1], true), (ops[2], true)]);
-        assert_eq!(l.ltail(0), 3);
+        let ops = [op(1, 0), op(2, 1), op(3, 64), op(4, 65), op(5, 0)];
+        let mut starts = [0; 5];
+        assert!(l.append(&ops, &mut starts, &t, nop).is_ok());
+        assert_eq!(starts, [0, 0, 1, 2, 4]);
+        assert_eq!(l.dtail(), 4);
+        assert_eq!(l.tail(), 5);
+        assert_eq!(l.commit_tail(), 5);
+    }
+
+    #[test]
+    fn replay_cursor_matches_line_starts_across_wrap() {
+        let l = L::new_heap(0, 0);
+        let a = l.register().unwrap();
+        let b = l.register().unwrap();
+        let cap = l.data_len();
+        let mut cursors = [0usize; 2];
+        let mut expected: Vec<usize> = Vec::new();
+        let mut seen: [Vec<usize>; 2] = [Vec::new(), Vec::new()];
+        let mut lines_total = 0;
+        let mut k = 0u64;
+        while lines_total < 3 * cap {
+            for (who, t) in [(0usize, &a), (1usize, &b)] {
+                let ops: Vec<_> = (0..7)
+                    .map(|j| {
+                        k += 1;
+                        op(k, ((k * 7919) % 20000) as usize * (j % 2))
+                    })
+                    .collect();
+                let mut starts = vec![0; ops.len()];
+                let mut f = |o: LogOp<u64>, _m: bool| {
+                    seen[who].push(cursors[who]);
+                    cursors[who] += lines_for(o.bytes);
+                };
+                l.append(&ops, &mut starts, t, &mut f).unwrap();
+                for o in ops.iter() {
+                    lines_total += lines_for(o.bytes);
+                }
+                expected.extend_from_slice(&starts);
+                for (w, tt) in [(0usize, &a), (1usize, &b)] {
+                    let mut g = |o: LogOp<u64>, _m: bool| {
+                        seen[w].push(cursors[w]);
+                        cursors[w] += lines_for(o.bytes);
+                    };
+                    l.exec(tt, &mut g);
+                }
+            }
+        }
+        assert!(l.dtail() > 3 * cap);
+        assert_eq!(seen[0], expected);
+        assert_eq!(seen[1], expected);
+    }
+
+    #[test]
+    #[should_panic]
+    fn oversized_batch_panics() {
+        let l = L::new_heap(0, 0);
+        let a = l.register().unwrap();
+        let mut s = [0; 1];
+        let _ = l.append(&[op(1, DBATCH_MAX * LINE + 1)], &mut s, &a, nop);
     }
 
     #[test]
     fn lagging_replica_blocks_gc() {
-        let l = L::new_heap(0);
+        let l = L::new_heap(0, 0);
         let a = l.register().unwrap();
         let _b = l.register().unwrap();
         let len = l.ops_len();
+        let mut s = [0; 1];
         let mut appended = 0;
         loop {
-            match l.append(&[op(1, 0)], &a, nop) {
+            match l.append(&[op(1, 64)], &mut s, &a, nop) {
                 Ok(_) => {
                     appended += 1;
                     l.exec(&a, &mut |_o, _m| {});
                 }
-                Err(r) => {
-                    assert_eq!(r, 1);
+                Err(e) => {
+                    assert_eq!(e, AppendError::NoLogSpace(1));
                     break;
                 }
             }
@@ -442,24 +615,27 @@ mod tests {
     }
 
     #[test]
-    fn head_advances_across_wraps() {
-        let l = L::new_heap(0);
-        let a = l.register().unwrap();
-        let b = l.register().unwrap();
-        let len = l.ops_len();
-        let mut last_head = 0;
-        for k in 0..3 * len as u64 {
-            l.append(&[op(k, 0)], &a, nop).unwrap();
-            let mut n = 0;
-            l.exec(&b, &mut |o, _m| {
-                assert_eq!(o.op, k);
-                n += 1;
-            });
-            assert_eq!(n, 1);
-            l.exec(&a, &mut |_o, _m| {});
-            assert!(l.head() >= last_head);
-            last_head = l.head();
+    fn mcs_mutual_exclusion() {
+        let l = Arc::new(L::new_heap(0, 0));
+        let counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let inside = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut hs = Vec::new();
+        for me in 0..4 {
+            let (l, c, inside) = (l.clone(), counter.clone(), inside.clone());
+            hs.push(std::thread::spawn(move || {
+                for _ in 0..20000 {
+                    l.inner().mcs_acquire(me);
+                    assert!(!inside.swap(true, Ordering::SeqCst));
+                    let v = c.load(Ordering::Relaxed);
+                    c.store(v + 1, Ordering::Relaxed);
+                    inside.store(false, Ordering::SeqCst);
+                    l.inner().mcs_release(me);
+                }
+            }));
         }
-        assert!(l.head() > len);
+        for h in hs {
+            h.join().unwrap();
+        }
+        assert_eq!(counter.load(Ordering::SeqCst), 80000);
     }
 }

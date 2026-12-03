@@ -17,13 +17,13 @@
 //!     fn dispatch(&self, _op: ()) -> u64 {
 //!         self.0
 //!     }
-//!     fn dispatch_mut(&mut self, op: u64, _bytes: usize) -> u64 {
+//!     fn dispatch_mut(&mut self, op: u64, _bytes: usize, _ls: usize) -> u64 {
 //!         self.0 += op;
 //!         self.0
 //!     }
 //! }
 //!
-//! let log = Log::<u64>::new_heap(0);
+//! let log = Log::<u64>::new_heap(0, 0);
 //! let one = NonZeroUsize::new(1).unwrap();
 //! let nr = NodeReplicated::<Counter>::new(one, |_| 0, log).unwrap();
 //! let t = nr.register(0).unwrap();
@@ -52,7 +52,10 @@ pub mod rwlock;
 #[path = "loom_rwlock.rs"]
 pub mod rwlock;
 
-pub use log::{Log, LogInner, LogOp, OpEntry, MAX_REPLICAS_PER_LOG};
+pub use log::{
+    lines_for, AppendError, CacheLine, Log, LogInner, LogOp, OpEntry,
+    DBATCH_MAX, LINE, MAX_REPLICAS_PER_LOG,
+};
 pub use replica::{CombinerLock, Replica, ReplicaId, ReplicaToken};
 
 pub trait Dispatch {
@@ -71,6 +74,7 @@ pub trait Dispatch {
         &mut self,
         op: Self::WriteOperation,
         bytes: usize,
+        line_start: usize,
     ) -> Self::Response;
 }
 
@@ -218,7 +222,7 @@ where
         op: D::WriteOperation,
         bytes: usize,
         tkn: ThreadToken,
-    ) -> D::Response {
+    ) -> (D::Response, usize) {
         self.replicas[tkn.rid]
             .execute_mut_bulk_begin(&self.log, op, bytes, tkn.rtkn)
     }
@@ -281,7 +285,7 @@ mod test {
         use futures::executor::block_on;
 
         let replicas = NonZeroUsize::new(1).unwrap();
-        let log = Log::new_heap(0);
+        let log = Log::new_heap(0, 0);
         let async_ds = NodeReplicated::<Data>::new(replicas, |_ac| 0, log)
             .expect("Can't create Ds");
         let ttkn = async_ds.register(0).expect("Unable to register with log");
