@@ -208,6 +208,18 @@ where
         Some(ThreadToken::new(replica_id, r.register()?))
     }
 
+    pub fn log(&self) -> &Log<D::WriteOperation> {
+        &self.log
+    }
+
+    pub fn num_replicas(&self) -> usize {
+        self.replicas.len()
+    }
+
+    pub fn node_id(&self, replica_id: ReplicaId) -> usize {
+        self.replicas[replica_id].node()
+    }
+
     pub fn execute_mut(
         &self,
         op: D::WriteOperation,
@@ -306,6 +318,11 @@ where
     #[doc(hidden)]
     pub fn sync(&self, tkn: ThreadToken) {
         self.replicas[tkn.rid].sync(&self.log)
+    }
+
+    #[doc(hidden)]
+    pub fn verify<F: FnMut(&D)>(&self, replica_id: ReplicaId, v: F) {
+        self.replicas[replica_id].verify(&self.log, v)
     }
 }
 
