@@ -346,6 +346,13 @@ impl<W: Copy> Log<W> {
         self.inner.dltails[idx.0 - 1].fetch_max(v, Ordering::AcqRel);
     }
 
+    pub fn reader(&self, _idx: &LogToken) -> BulkReader<'_> {
+        BulkReader {
+            data: &self.data,
+            inner: self.inner,
+        }
+    }
+
     pub fn writer(&self) -> BulkWriter<'_> {
         BulkWriter { data: &self.data }
     }
@@ -598,6 +605,50 @@ impl<W: Copy> Log<W> {
     }
 }
 
+pub struct BulkReader<'a> {
+    data: &'a [CacheLine],
+    inner: &'a LogInner,
+}
+
+impl<'a> BulkReader<'a> {
+    fn check(&self, line_start: usize) {
+        if line_start < self.inner.dhead.load(Ordering::Acquire) {
+            panic!("bulk_nr: data at line {} was reclaimed", line_start);
+        }
+    }
+
+    pub fn read(&self, line_start: usize, bytes: usize, dst: &mut [u8]) {
+        let dst = &mut dst[..bytes];
+        let n = lines_for(bytes);
+        if n == 0 {
+            return;
+        }
+        self.check(line_start);
+        debug_assert!(line_start + n <= self.inner.dcommit());
+        let cap = self.data.len();
+        for i in 0..n {
+            let l = &self.data[(line_start + i) & (cap - 1)];
+            unsafe { flush_cache_line(l.0.get() as *const u8) };
+        }
+        unsafe { _mm_mfence() };
+
+        let base = self.data.as_ptr() as *const u8;
+        let off = (line_start & (cap - 1)) * LINE;
+        let first = core::cmp::min(bytes, cap * LINE - off);
+        unsafe {
+            ptr::copy_nonoverlapping(base.add(off), dst.as_mut_ptr(), first);
+            if first < bytes {
+                ptr::copy_nonoverlapping(
+                    base,
+                    dst.as_mut_ptr().add(first),
+                    bytes - first,
+                );
+            }
+        }
+        self.check(line_start);
+    }
+}
+
 pub struct BulkWriter<'a> {
     data: &'a [CacheLine],
 }
@@ -702,6 +753,13 @@ mod tests {
             h.join().unwrap();
         }
         assert_eq!(l.dcommit(), total);
+
+        let r = l.reader(&t);
+        for (i, b) in sizes.iter().enumerate() {
+            let mut dst = vec![0u8; *b];
+            r.read(starts[i], *b, &mut dst);
+            assert!(dst.iter().all(|x| *x == i as u8));
+        }
     }
 
     #[test]

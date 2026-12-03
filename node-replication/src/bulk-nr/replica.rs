@@ -199,7 +199,25 @@ where
             #[cfg(loom)]
             loom::thread::yield_now();
         }
-        self.data.read(idx.tid() - 1).dispatch(op)
+
+        loop {
+            let end = {
+                let g = self.data.read(idx.tid() - 1);
+                match g.read_needs(&op) {
+                    None => return g.dispatch(op),
+                    Some(end) => end,
+                }
+            };
+            while slog.dcommit() < end {
+                spin_loop();
+                #[cfg(loom)]
+                loom::thread::yield_now();
+            }
+            self.try_sync(slog);
+            spin_loop();
+            #[cfg(loom)]
+            loom::thread::yield_now();
+        }
     }
 
     fn get_response(&self, slog: &Log<W<D>>, idx: usize) -> (R<D>, usize) {
@@ -267,8 +285,9 @@ where
         self.drain_locked(slog, data);
     }
 
-    fn drain_locked(&self, slog: &Log<W<D>>, _data: &mut D) {
+    fn drain_locked(&self, slog: &Log<W<D>>, data: &mut D) {
         let dc = slog.dcommit();
+        data.bulk_drain(dc, &slog.reader(&self.log_tkn));
         let v = core::cmp::min(dc, self.dcursor.get());
         slog.set_dltail(&self.log_tkn, v);
     }
@@ -450,6 +469,7 @@ where
 pub(crate) mod test {
     extern crate std;
 
+    use super::super::log::BulkReader;
     use super::*;
 
     #[derive(Default)]
@@ -476,6 +496,12 @@ pub(crate) mod test {
             self.junk += 1;
             self.lines.push((bytes, line_start));
             Ok(107)
+        }
+
+        fn bulk_drain(&mut self, _dcommit: usize, _ring: &BulkReader) {}
+
+        fn read_needs(&self, _op: &Self::ReadOperation<'_>) -> Option<usize> {
+            None
         }
     }
 

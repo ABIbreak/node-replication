@@ -4,7 +4,7 @@
 //! ```
 //! #![feature(generic_associated_types)]
 //! use core::num::NonZeroUsize;
-//! use node_replication::bulk_nr::{Dispatch, Log, NodeReplicated};
+//! use node_replication::bulk_nr::{BulkReader, Dispatch, Log, NodeReplicated};
 //!
 //! #[derive(Default)]
 //! struct Counter(u64);
@@ -20,6 +20,10 @@
 //!     fn dispatch_mut(&mut self, op: u64, _bytes: usize, _ls: usize) -> u64 {
 //!         self.0 += op;
 //!         self.0
+//!     }
+//!     fn bulk_drain(&mut self, _dcommit: usize, _ring: &BulkReader) {}
+//!     fn read_needs(&self, _op: &()) -> Option<usize> {
+//!         None
 //!     }
 //! }
 //!
@@ -53,8 +57,8 @@ pub mod rwlock;
 pub mod rwlock;
 
 pub use log::{
-    lines_for, AppendError, BulkWriter, CacheLine, Log, LogInner, LogOp,
-    OpEntry, DBATCH_MAX, LINE, MAX_REPLICAS_PER_LOG,
+    lines_for, AppendError, BulkReader, BulkWriter, CacheLine, Log, LogInner,
+    LogOp, OpEntry, DBATCH_MAX, LINE, MAX_REPLICAS_PER_LOG,
 };
 pub use replica::{CombinerLock, Replica, ReplicaId, ReplicaToken};
 
@@ -76,6 +80,10 @@ pub trait Dispatch {
         bytes: usize,
         line_start: usize,
     ) -> Self::Response;
+
+    fn bulk_drain(&mut self, dcommit: usize, ring: &BulkReader);
+
+    fn read_needs(&self, op: &Self::ReadOperation<'_>) -> Option<usize>;
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
