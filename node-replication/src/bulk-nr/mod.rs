@@ -78,8 +78,6 @@ use core::num::NonZeroUsize;
 #[cfg(feature = "async")]
 use reusable_box::ReusableBoxFuture;
 
-use arrayvec::ArrayVec;
-
 mod context;
 pub mod log;
 pub mod replica;
@@ -94,9 +92,7 @@ pub mod rwlock;
 pub mod rwlock;
 
 pub use log::{Log, MAX_REPLICAS_PER_LOG};
-pub use replica::{
-    CombinerLock, Replica, ReplicaError, ReplicaId, ReplicaToken,
-};
+pub use replica::{CombinerLock, Replica, ReplicaId, ReplicaToken};
 
 pub trait Dispatch {
     #[cfg(not(feature = "async"))]
@@ -270,92 +266,12 @@ where
         }
     }
 
-    fn try_execute_mut<'a>(
-        &'a self,
-        op: <D as Dispatch>::WriteOperation,
-        tkn: ThreadToken,
-        cl: Option<CombinerLock<'a, D>>,
-    ) -> Result<<D as Dispatch>::Response, ReplicaError<D>> {
-        if let Some(combiner_lock) = cl {
-            self.replicas[tkn.rid].execute_mut_locked(
-                &self.log,
-                op,
-                tkn.rtkn,
-                combiner_lock,
-            )
-        } else {
-            self.replicas[tkn.rid].execute_mut(&self.log, op, tkn.rtkn)
-        }
-    }
-
     pub fn execute_mut(
         &self,
         op: <D as Dispatch>::WriteOperation,
         tkn: ThreadToken,
     ) -> <D as Dispatch>::Response {
-        enum ResolveOp<'a, D: core::marker::Sync + Dispatch + Sized> {
-            Exec(Option<CombinerLock<'a, D>>),
-            Sync(ReplicaId),
-        }
-
-        let mut q = ArrayVec::<
-            ResolveOp<D>,
-            { crate::log::MAX_REPLICAS_PER_LOG },
-        >::new();
-        loop {
-            match q.pop().unwrap_or(ResolveOp::Exec(None)) {
-                ResolveOp::Exec(cl) => {
-                    match self.try_execute_mut(op.clone(), tkn, cl) {
-                        Ok(resp) => {
-                            assert!(q.is_empty());
-                            return resp;
-                        }
-                        Err(ReplicaError::NoLogSpace(stuck_ridx, cl_acq)) => {
-                            assert_ne!(stuck_ridx, tkn.rid);
-                            q.push(ResolveOp::Exec(Some(cl_acq)));
-                            q.push(ResolveOp::Sync(stuck_ridx));
-                        }
-                        Err(ReplicaError::GcFailed(stuck_ridx)) => {
-                            {
-                                assert_ne!(stuck_ridx, tkn.rid);
-                                let _aftkn =
-                                    self.affinity_mngr.switch(stuck_ridx);
-                                self.replicas[stuck_ridx].sync(&self.log);
-                            }
-                            return self.replicas[tkn.rid]
-                                .get_response(&self.log, tkn.rtkn.tid())
-                                .expect("GcFailed has to produced a response");
-                        }
-                    }
-                }
-                ResolveOp::Sync(ridx) => {
-                    debug_assert_ne!(ridx, tkn.rid);
-                    let _aftkn = self.affinity_mngr.switch(ridx);
-                    self.replicas[ridx].try_sync(&self.log);
-                }
-            }
-        }
-    }
-
-    fn try_execute<'a, 'rop>(
-        &'a self,
-        op: <D as Dispatch>::ReadOperation<'rop>,
-        tkn: ThreadToken,
-        cl: Option<CombinerLock<'a, D>>,
-    ) -> Result<
-        <D as Dispatch>::Response,
-        (ReplicaError<D>, <D as Dispatch>::ReadOperation<'rop>),
-    > {
-        if let Some(combiner_lock) = cl {
-            self.replicas[tkn.rid].execute_locked(
-                &self.log,
-                op,
-                tkn.rtkn,
-                combiner_lock,
-            )
-        } else {
-            self.replicas[tkn.rid].execute(&self.log, op, tkn.rtkn)
-        }
+        self.replicas[tkn.rid].execute_mut(&self.log, op, tkn.rtkn)
     }
 
     pub fn execute(
@@ -363,46 +279,7 @@ where
         op: <D as Dispatch>::ReadOperation<'_>,
         tkn: ThreadToken,
     ) -> <D as Dispatch>::Response {
-        enum ResolveOp<'a, 'rop, D: core::marker::Sync + Dispatch + Sized> {
-            Exec(Option<CombinerLock<'a, D>>, D::ReadOperation<'rop>),
-            Sync(ReplicaId),
-        }
-
-        let mut q = ArrayVec::<
-            ResolveOp<D>,
-            { crate::log::MAX_REPLICAS_PER_LOG },
-        >::new();
-        q.push(ResolveOp::Exec(None, op));
-        loop {
-            match q.pop().unwrap() {
-                ResolveOp::Exec(cl, op) => {
-                    match self.try_execute(op, tkn, cl) {
-                        Ok(resp) => {
-                            assert!(q.is_empty());
-                            return resp;
-                        }
-                        Err((
-                            ReplicaError::NoLogSpace(stuck_ridx, cl_acq),
-                            op,
-                        )) => {
-                            assert!(stuck_ridx != tkn.rid);
-                            q.push(ResolveOp::Exec(Some(cl_acq), op));
-                            q.push(ResolveOp::Sync(stuck_ridx));
-                        }
-                        Err((ReplicaError::GcFailed(stuck_ridx), op)) => {
-                            assert_ne!(stuck_ridx, tkn.rid);
-                            q.push(ResolveOp::Exec(None, op));
-                            q.push(ResolveOp::Sync(stuck_ridx));
-                        }
-                    }
-                }
-                ResolveOp::Sync(ridx) => {
-                    debug_assert_ne!(ridx, tkn.rid);
-                    let _aftkn = self.affinity_mngr.switch(ridx);
-                    self.replicas[ridx].try_sync(&self.log);
-                }
-            }
-        }
+        self.replicas[tkn.rid].execute(&self.log, op, tkn.rtkn)
     }
 
     #[cfg(feature = "async")]

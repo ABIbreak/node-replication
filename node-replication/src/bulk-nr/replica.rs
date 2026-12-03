@@ -13,38 +13,13 @@ use crossbeam_utils::CachePadded;
 use loom::sync::atomic::{AtomicUsize, Ordering};
 
 use super::context::Context;
-use super::log::{Log, LogToken};
+use super::log::{Log, LogToken, WARN_THRESHOLD};
 use super::rwlock::RwLock;
 use super::Dispatch;
 
 pub use crate::replica::ReplicaId;
 pub use crate::replica::ReplicaToken;
 pub use crate::replica::MAX_THREADS_PER_REPLICA;
-
-pub enum ReplicaError<'r, D>
-where
-    D: Sized + Dispatch + Sync,
-{
-    NoLogSpace(ReplicaId, CombinerLock<'r, D>),
-
-    GcFailed(ReplicaId),
-}
-
-impl<D> Debug for ReplicaError<'_, D>
-where
-    D: Sized + Dispatch + Sync,
-{
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            ReplicaError::NoLogSpace(rid, _cl) => {
-                write!(f, "ReplicaError::NoLogSpace(rid = {})", rid)
-            }
-            ReplicaError::GcFailed(rid) => {
-                write!(f, "ReplicaError::GcFailed(rid = {})", rid)
-            }
-        }
-    }
-}
 
 pub struct Replica<D>
 where
@@ -184,24 +159,14 @@ where
         slog: &Log<<D as Dispatch>::WriteOperation>,
         op: <D as Dispatch>::WriteOperation,
         idx: ReplicaToken,
-    ) -> Result<<D as Dispatch>::Response, ReplicaError<D>> {
+    ) -> <D as Dispatch>::Response {
         while !self.make_pending(op.clone(), idx.tid()) {
+            self.try_combine(slog);
+            spin_loop();
             #[cfg(loom)]
             loom::thread::yield_now();
         }
-        self.try_combine(slog)?;
-
-        self.get_response(slog, idx.tid())
-    }
-
-    pub fn execute_mut_locked<'lock>(
-        &'lock self,
-        slog: &Log<<D as Dispatch>::WriteOperation>,
-        _op: <D as Dispatch>::WriteOperation,
-        idx: ReplicaToken,
-        combiner_lock: CombinerLock<'lock, D>,
-    ) -> Result<<D as Dispatch>::Response, ReplicaError<D>> {
-        self.combine(slog, combiner_lock)?;
+        self.try_combine(slog);
         self.get_response(slog, idx.tid())
     }
 
@@ -210,75 +175,36 @@ where
         slog: &Log<<D as Dispatch>::WriteOperation>,
         op: <D as Dispatch>::ReadOperation<'rop>,
         idx: ReplicaToken,
-    ) -> Result<
-        <D as Dispatch>::Response,
-        (ReplicaError<D>, <D as Dispatch>::ReadOperation<'rop>),
-    > {
+    ) -> <D as Dispatch>::Response {
         let ctail = slog.get_ctail();
         while !slog.is_replica_synced_for_reads(&self.log_tkn, ctail) {
-            if let Err(e) = self.try_combine(slog) {
-                return Err((e, op));
-            }
+            self.try_combine(slog);
             spin_loop();
             #[cfg(loom)]
             loom::thread::yield_now();
         }
-
-        return Ok(self.data.read(idx.tid() - 1).dispatch(op));
-    }
-
-    pub fn execute_locked<'rop, 'lock>(
-        &'lock self,
-        slog: &Log<<D as Dispatch>::WriteOperation>,
-        op: <D as Dispatch>::ReadOperation<'rop>,
-        idx: ReplicaToken,
-        combiner_lock: CombinerLock<'lock, D>,
-    ) -> Result<
-        <D as Dispatch>::Response,
-        (ReplicaError<D>, <D as Dispatch>::ReadOperation<'rop>),
-    > {
-        let ctail = slog.get_ctail();
-        if !slog.is_replica_synced_for_reads(&self.log_tkn, ctail) {
-            if let Err(e) = self.combine(slog, combiner_lock) {
-                return Err((e, op));
-            }
-        }
-        assert!(slog.is_replica_synced_for_reads(&self.log_tkn, ctail));
-        while !slog.is_replica_synced_for_reads(&self.log_tkn, ctail) {
-            if let Err(e) = self.try_combine(slog) {
-                return Err((e, op));
-            }
-            spin_loop();
-            #[cfg(loom)]
-            loom::thread::yield_now();
-        }
-
-        Ok(self.data.read(idx.tid() - 1).dispatch(op))
+        self.data.read(idx.tid() - 1).dispatch(op)
     }
 
     pub(crate) fn get_response(
         &self,
         slog: &Log<<D as Dispatch>::WriteOperation>,
         idx: usize,
-    ) -> Result<<D as Dispatch>::Response, ReplicaError<D>> {
+    ) -> <D as Dispatch>::Response {
         let mut iter = 0;
-        let interval = if cfg!(loom) { 1 } else { 1 << 29 };
-
+        let interval = if cfg!(loom) { 1 } else { 1 << 10 };
         loop {
-            let r = self.contexts[idx - 1].res();
-            if let Some(resp) = r {
-                return Ok(resp);
+            if let Some(resp) = self.contexts[idx - 1].res() {
+                return resp;
             }
-
             iter += 1;
-
             #[cfg(loom)]
             loom::thread::yield_now();
-
             if iter == interval {
-                self.try_combine(slog)?;
+                self.try_combine(slog);
                 iter = 0;
             }
+            spin_loop();
         }
     }
 
@@ -363,17 +289,9 @@ where
         }
     }
 
-    fn try_combine<'r>(
-        &'r self,
-        slog: &Log<<D as Dispatch>::WriteOperation>,
-    ) -> Result<(), ReplicaError<D>> {
+    fn try_combine(&self, slog: &Log<<D as Dispatch>::WriteOperation>) {
         if let Some(combiner_lock) = self.acquire_combiner_lock() {
-            self.combine(slog, combiner_lock)?;
-            Ok(())
-        } else {
-            #[cfg(loom)]
-            loom::thread::yield_now();
-            Ok(())
+            self.combine(slog, combiner_lock);
         }
     }
 
@@ -411,8 +329,8 @@ where
     pub(crate) fn combine<'r>(
         &'r self,
         slog: &Log<<D as Dispatch>::WriteOperation>,
-        combiner_lock: CombinerLock<'r, D>,
-    ) -> Result<(), ReplicaError<D>> {
+        _lock: CombinerLock<'r, D>,
+    ) {
         let num_registered_threads = self.next.load(Ordering::Relaxed);
         let mut results = self.result.borrow_mut();
         let mut buffer = self.buffer.borrow_mut();
@@ -422,25 +340,46 @@ where
 
         self.collect_thread_ops(&mut buffer, operations.as_mut_slice());
 
-        let res = {
-            let mut data = self.data.write(num_registered_threads);
-            let f = |o: <D as Dispatch>::WriteOperation, mine: bool| {
-                #[cfg(not(loom))]
-                let resp = data.dispatch_mut(o);
-                #[cfg(loom)]
-                let resp = data.dispatch_mut(o);
-                if mine {
-                    results.push(resp);
-                }
+        let mut iteration: usize = 0;
+        loop {
+            let res = {
+                let mut data = self.data.write(num_registered_threads);
+                let f = |o: <D as Dispatch>::WriteOperation, mine: bool| {
+                    let resp = data.dispatch_mut(o);
+                    if mine {
+                        results.push(resp);
+                    }
+                };
+                slog.append(&buffer, &self.log_tkn, f)
             };
-            match slog.append(&buffer, &self.log_tkn, f) {
-                Ok(None) => Ok(()),
-                Ok(Some(r)) => Err(ReplicaError::GcFailed(r)),
+            match res {
+                Ok(_) => break,
                 Err(r) => {
-                    return Err(ReplicaError::NoLogSpace(r, combiner_lock));
+                    iteration += 1;
+                    if iteration % WARN_THRESHOLD == 0 {
+                        warn!(
+                            "replica {} waits for log space on {}",
+                            self.log_tkn.0 - 1,
+                            r
+                        );
+                    }
+                    {
+                        let mut data = self.data.write(num_registered_threads);
+                        let mut f =
+                            |o: <D as Dispatch>::WriteOperation, mine: bool| {
+                                let resp = data.dispatch_mut(o);
+                                if mine {
+                                    results.push(resp);
+                                }
+                            };
+                        slog.exec(&self.log_tkn, &mut f);
+                    }
+                    spin_loop();
+                    #[cfg(loom)]
+                    loom::thread::yield_now();
                 }
             }
-        };
+        }
 
         {
             let mut data = self.data.write(num_registered_threads);
@@ -464,8 +403,6 @@ where
             s += operations[i - 1];
             operations[i - 1] = 0;
         }
-
-        res
     }
 }
 
@@ -585,7 +522,7 @@ pub(crate) mod test {
         let _idx = repl.register();
 
         repl.make_pending(121, 1);
-        assert!(repl.try_combine(&slog).is_ok());
+        repl.try_combine(&slog);
 
         assert_eq!(repl.combiner.load(Ordering::SeqCst), 0);
         assert_eq!(repl.data.read(0).junk, 1);
@@ -600,7 +537,7 @@ pub(crate) mod test {
 
         repl.next.store(9, Ordering::SeqCst);
         repl.make_pending(121, 8);
-        assert!(repl.try_combine(&slog).is_ok());
+        repl.try_combine(&slog);
 
         assert_eq!(repl.data.read(0).junk, 1);
         assert_eq!(repl.contexts[7].res(), Some(Ok(107)));
@@ -616,7 +553,7 @@ pub(crate) mod test {
         repl.next.store(9, Ordering::SeqCst);
         repl.combiner.store(8, Ordering::SeqCst);
         repl.make_pending(121, 1);
-        assert!(repl.try_combine(&slog).is_ok());
+        repl.try_combine(&slog);
 
         assert_eq!(repl.data.read(0).junk, 0);
         assert_eq!(repl.contexts[0].res(), None);
@@ -629,7 +566,7 @@ pub(crate) mod test {
         let repl = Replica::<Data>::new(lt);
         let idx = repl.register().unwrap();
 
-        assert_eq!(Ok(107), repl.execute_mut(&slog, 121, idx).unwrap());
+        assert_eq!(Ok(107), repl.execute_mut(&slog, 121, idx));
         assert_eq!(1, repl.data.read(0).junk);
     }
 
@@ -642,7 +579,7 @@ pub(crate) mod test {
 
         repl.make_pending(121, 1);
 
-        assert_eq!(repl.get_response(&slog, 1).unwrap(), Ok(107));
+        assert_eq!(repl.get_response(&slog, 1), Ok(107));
     }
 
     #[test]
@@ -652,8 +589,8 @@ pub(crate) mod test {
         let repl = Replica::<Data>::new(lt);
         let idx = repl.register().expect("Failed to register with replica.");
 
-        assert_eq!(Ok(107), repl.execute_mut(&slog, 121, idx).unwrap());
-        assert_eq!(Ok(1), repl.execute(&slog, 11, idx).unwrap());
+        assert_eq!(Ok(107), repl.execute_mut(&slog, 121, idx));
+        assert_eq!(Ok(1), repl.execute(&slog, 11, idx));
     }
 
     #[test]
@@ -668,6 +605,6 @@ pub(crate) mod test {
         slog.exec(&lt, &mut |_o, _mine| {});
 
         let t1 = repl.register().expect("Failed to register with replica.");
-        assert_eq!(Ok(2), repl.execute(&slog, 11, t1).unwrap());
+        assert_eq!(Ok(2), repl.execute(&slog, 11, t1));
     }
 }
