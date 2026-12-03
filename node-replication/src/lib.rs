@@ -34,6 +34,10 @@ pub mod replica;
 pub mod cnr;
 pub mod nr;
 
+#[cfg(feature = "scr")]
+#[path = "bulk-nr/mod.rs"]
+pub mod bulk_nr;
+
 #[cfg(doctest)]
 mod test_readme {
     macro_rules! external_doc_test {
