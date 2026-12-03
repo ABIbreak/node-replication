@@ -102,6 +102,7 @@ pub struct LogInner {
     mcs_tail: CachePadded<AtomicUsize>,
     qnodes: [CachePadded<QNode>; MAX_REPLICAS_PER_LOG],
     pub(crate) dtail: CachePadded<AtomicUsize>,
+    pub(crate) dcommit: CachePadded<AtomicUsize>,
 }
 
 impl LogInner {
@@ -118,6 +119,7 @@ impl LogInner {
             mcs_tail: CachePadded::new(AtomicUsize::new(NIL)),
             qnodes: core::array::from_fn(|_| CachePadded::new(QNode::new())),
             dtail: CachePadded::new(AtomicUsize::new(0)),
+            dcommit: CachePadded::new(AtomicUsize::new(0)),
         }
     }
 
@@ -156,6 +158,30 @@ impl LogInner {
             }
         }
         self.qnodes[next].locked.store(false, Ordering::Release);
+    }
+
+    #[doc(hidden)]
+    pub fn dcommit_advance(&self, line_start: usize, lines: usize) {
+        if lines == 0 {
+            return;
+        }
+        let mut iteration: usize = 1;
+        while self.dcommit.load(Ordering::Acquire) != line_start {
+            if iteration % (WARN_THRESHOLD << 20) == 0 {
+                warn!(
+                    "dcommit_advance(line_start={}, lines={}) waiting...",
+                    line_start, lines
+                );
+            }
+            iteration += 1;
+            relax();
+        }
+        self.dcommit.store(line_start + lines, Ordering::Release);
+    }
+
+    #[doc(hidden)]
+    pub fn dcommit(&self) -> usize {
+        self.dcommit.load(Ordering::Acquire)
     }
 }
 
@@ -294,6 +320,24 @@ impl<W: Copy> Log<W> {
 
     pub fn dtail(&self) -> usize {
         self.inner.dtail.load(Ordering::Acquire)
+    }
+
+    pub fn dcommit(&self) -> usize {
+        self.inner.dcommit()
+    }
+
+    pub fn writer(&self) -> BulkWriter<'_> {
+        BulkWriter { data: &self.data }
+    }
+
+    pub fn commit_bulk(&self, line_start: usize, src: &[u8]) {
+        let lines = lines_for(src.len());
+        if lines == 0 {
+            return;
+        }
+        self.writer().write(line_start, src);
+        unsafe { _mm_sfence() };
+        self.inner.dcommit_advance(line_start, lines);
     }
 
     pub(crate) fn find_min_tail(&self) -> (usize, usize) {
@@ -490,7 +534,9 @@ impl<W: Copy> Log<W> {
         for c in [&i.head, &i.tail, &i.ctail, &i.commit_tail] {
             c.store(0, Ordering::SeqCst);
         }
-        i.dtail.store(0, Ordering::SeqCst);
+        for c in [&i.dtail, &i.dcommit] {
+            c.store(0, Ordering::SeqCst);
+        }
         i.next.store(1, Ordering::SeqCst);
         i.mcs_tail.store(NIL, Ordering::SeqCst);
         for r in 0..MAX_REPLICAS_PER_LOG {
@@ -498,6 +544,39 @@ impl<W: Copy> Log<W> {
         }
         for e in self.ops.iter() {
             ptr::write(e.as_ptr(), Entry::default());
+        }
+    }
+}
+
+pub struct BulkWriter<'a> {
+    data: &'a [CacheLine],
+}
+
+impl<'a> BulkWriter<'a> {
+    pub fn write(&self, line_start: usize, src: &[u8]) {
+        let bytes = src.len();
+        let n = lines_for(bytes);
+        if n == 0 {
+            return;
+        }
+        let cap = self.data.len();
+        assert!(n <= cap);
+        let base = self.data.as_ptr() as *mut CacheLine as *mut u8;
+        let off = (line_start & (cap - 1)) * LINE;
+        let first = core::cmp::min(bytes, cap * LINE - off);
+        unsafe {
+            ptr::copy_nonoverlapping(src.as_ptr(), base.add(off), first);
+            if first < bytes {
+                ptr::copy_nonoverlapping(
+                    src.as_ptr().add(first),
+                    base,
+                    bytes - first,
+                );
+            }
+        }
+        for i in 0..n {
+            let l = &self.data[(line_start + i) & (cap - 1)];
+            unsafe { flush_cache_line(l.0.get() as *const u8) };
         }
     }
 }
@@ -536,6 +615,43 @@ mod tests {
         assert_eq!(l.dtail(), 4);
         assert_eq!(l.tail(), 5);
         assert_eq!(l.commit_tail(), 5);
+        assert_eq!(l.dcommit(), 0);
+    }
+
+    #[test]
+    fn dcommit_advances_in_order() {
+        let l = Arc::new(L::new_heap(0, 0));
+        let t = l.register().unwrap();
+        let sizes = [100usize, 3000, 64, 1, 700, 5000, 9];
+        let ops: Vec<_> = sizes
+            .iter()
+            .enumerate()
+            .map(|(i, b)| op(i as u64, *b))
+            .collect();
+        let mut starts = vec![0; ops.len()];
+        l.append(&ops, &mut starts, &t, nop).unwrap();
+        let total: usize = sizes.iter().map(|b| lines_for(*b)).sum();
+
+        let mut hs = Vec::new();
+        for (i, b) in sizes.iter().enumerate().rev() {
+            let l = l.clone();
+            let s = starts[i];
+            let b = *b;
+            hs.push(std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(
+                    (sizes.len() - i) as u64 * 5,
+                ));
+                let src = vec![i as u8; b];
+                l.commit_bulk(s, &src);
+                assert!(l.dcommit() >= s + lines_for(b));
+            }));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        assert_eq!(l.dcommit(), 0);
+        for h in hs {
+            h.join().unwrap();
+        }
+        assert_eq!(l.dcommit(), total);
     }
 
     #[test]
@@ -579,6 +695,24 @@ mod tests {
         assert!(l.dtail() > 3 * cap);
         assert_eq!(seen[0], expected);
         assert_eq!(seen[1], expected);
+    }
+
+    #[test]
+    fn unfinished_copy_does_not_delay_replay() {
+        let l = L::new_heap(0, 0);
+        let a = l.register().unwrap();
+        let b = l.register().unwrap();
+        let mut s1 = [0; 1];
+        l.append(&[op(1, 4096)], &mut s1, &a, nop).unwrap();
+        let mut s2 = [0; 2];
+        l.append(&[op(2, 0), op(3, 0)], &mut s2, &b, nop).unwrap();
+        assert_eq!(l.commit_tail(), 3);
+        let mut n = 0;
+        l.exec(&b, &mut |_o, _m| n += 1);
+        assert_eq!(n, 3);
+        assert_eq!(l.dcommit(), 0);
+        l.commit_bulk(s1[0], &[7u8; 4096]);
+        assert_eq!(l.dcommit(), 64);
     }
 
     #[test]

@@ -53,8 +53,8 @@ pub mod rwlock;
 pub mod rwlock;
 
 pub use log::{
-    lines_for, AppendError, CacheLine, Log, LogInner, LogOp, OpEntry,
-    DBATCH_MAX, LINE, MAX_REPLICAS_PER_LOG,
+    lines_for, AppendError, BulkWriter, CacheLine, Log, LogInner, LogOp,
+    OpEntry, DBATCH_MAX, LINE, MAX_REPLICAS_PER_LOG,
 };
 pub use replica::{CombinerLock, Replica, ReplicaId, ReplicaToken};
 
@@ -216,6 +216,17 @@ where
         self.replicas[tkn.rid].execute_mut(&self.log, op, tkn.rtkn)
     }
 
+    pub fn execute_mut_bulk(
+        &self,
+        op: D::WriteOperation,
+        src: &[u8],
+        tkn: ThreadToken,
+    ) -> D::Response {
+        let (r, ls) = self.execute_mut_bulk_begin(op, src.len(), tkn);
+        self.execute_mut_bulk_finish(ls, src);
+        r
+    }
+
     #[doc(hidden)]
     pub fn execute_mut_bulk_begin(
         &self,
@@ -225,6 +236,11 @@ where
     ) -> (D::Response, usize) {
         self.replicas[tkn.rid]
             .execute_mut_bulk_begin(&self.log, op, bytes, tkn.rtkn)
+    }
+
+    #[doc(hidden)]
+    pub fn execute_mut_bulk_finish(&self, line_start: usize, src: &[u8]) {
+        self.log.commit_bulk(line_start, src);
     }
 
     pub fn execute(
