@@ -22,6 +22,28 @@ use static_assertions::const_assert;
 use crate::context::MAX_PENDING_OPS;
 use crate::replica::MAX_THREADS_PER_REPLICA;
 
+#[cfg(feature = "scr")]
+use core::arch::asm;
+
+#[cfg(feature = "scr")]
+#[inline(always)]
+pub unsafe fn flush_cache_line(ptr: *const u8) {
+    asm!("clflushopt [{}]", in(reg) ptr, options(nostack, preserves_flags));
+}
+
+/// Flushes every cache line spanned by `*ptr`; `ptr` must be cache-line aligned
+/// (e.g. a log `Entry`, which is `repr(align(64))`). Callers fence as needed.
+#[cfg(feature = "scr")]
+#[inline(always)]
+pub unsafe fn flush_object<T>(ptr: *const T) {
+    let base = ptr as *const u8;
+    let mut off = 0;
+    while off < size_of::<T>() {
+        flush_cache_line(base.add(off));
+        off += 64;
+    }
+}
+
 /// A token that identifies a replica for a log.
 ///
 /// The replica is supposed to call [`Log::register()`] to get the token.
@@ -34,10 +56,10 @@ pub struct LogToken(pub usize);
 /// The default size of the shared log in bytes. If constructed using the default
 /// constructor, the log will be these many bytes in size.
 ///
-/// Currently set to 2 MiB which seems like a good space/performance trade-off for most
+/// Currently set to 64 MiB which seems like a good space/performance trade-off for most
 /// operation types. In general after more than 100k entries, there is little impact for
 /// performance from the actual log size.
-pub const DEFAULT_LOG_BYTES: usize = 2 * 1024 * 1024;
+pub const DEFAULT_LOG_BYTES: usize = 64 * 1024 * 1024;
 const_assert!(DEFAULT_LOG_BYTES.is_power_of_two());
 
 /// The maximum number of replicas that can be registered with the log (plus one
@@ -149,6 +171,13 @@ where
     /// all replicas registered against this log.
     pub(crate) ctail: CachePadded<AtomicUsize>,
 
+    /// Index <= tail below which every entry is published, i.e. written back to
+    /// memory and safe to replay. Appenders advance it in log order after writing
+    /// back their entries; replicas replay up to it. Like tail, it lives in the
+    /// coherent region (SCR), so replicas read it without flushing and never touch
+    /// the non-coherent lines of entries that are still being written.
+    pub(crate) commit_tail: CachePadded<AtomicUsize>,
+
     /// Array consisting of the local tail of each replica registered with the log.
     /// Required for garbage collection; since replicas make progress over the log
     /// independently, we want to make sure that we don't garbage collect operations
@@ -252,6 +281,7 @@ where
                 head: CachePadded::new(AtomicUsize::new(0usize)),
                 tail: CachePadded::new(AtomicUsize::new(0usize)),
                 ctail: CachePadded::new(AtomicUsize::new(0usize)),
+                commit_tail: CachePadded::new(AtomicUsize::new(0usize)),
                 ltails: [LTAIL_DEFAULT; MAX_REPLICAS_PER_LOG],
                 next: CachePadded::new(AtomicUsize::new(1usize)),
                 lmasks: [LMASK_DEFAULT; MAX_REPLICAS_PER_LOG],
@@ -269,6 +299,7 @@ where
                 head: CachePadded::new(AtomicUsize::new(0usize)),
                 tail: CachePadded::new(AtomicUsize::new(0usize)),
                 ctail: CachePadded::new(AtomicUsize::new(0usize)),
+                commit_tail: CachePadded::new(AtomicUsize::new(0usize)),
                 ltails: arr![CachePadded::new(AtomicUsize::new(0)); 3], // MAX_REPLICAS_PER_LOG
                 next: CachePadded::new(AtomicUsize::new(1usize)),
                 lmasks: [LMASK_DEFAULT; MAX_REPLICAS_PER_LOG],
