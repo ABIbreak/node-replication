@@ -40,10 +40,16 @@ use alloc::vec::Vec;
 use core::fmt::Debug;
 use core::marker::Sync;
 use core::num::NonZeroUsize;
+#[cfg(not(loom))]
+use core::sync::atomic::{AtomicBool, Ordering};
+#[cfg(not(loom))]
+use core::time::Duration;
 #[cfg(feature = "async")]
 use reusable_box::ReusableBoxFuture;
 
 mod context;
+#[cfg(not(loom))]
+mod heartbeat;
 pub mod log;
 pub mod replica;
 #[cfg(feature = "async")]
@@ -259,15 +265,36 @@ where
         self.replicas[tkn.rid].execute(&self.log, op, tkn.rtkn)
     }
 
-    pub fn tick(&self, replica_id: ReplicaId) {
-        let _aff = self.affinity_mngr.switch(replica_id);
-        self.replicas[replica_id].tick(&self.log);
-    }
-
-    pub fn tick_all(&self) {
-        for rid in 0..self.replicas.len() {
-            self.tick(rid);
-        }
+    /// AI: Blocks until `stop` is set; run it on a thread dedicated to it,
+    /// AI: one per node. In cxltmpfs this must not be a thread that services
+    /// AI: FUSE requests: it never returns while the mount is up, and the
+    /// AI: catch-up syncs it performs would add latency to requests.
+    #[cfg(not(loom))]
+    pub fn run_heartbeat(&self, stop: &AtomicBool) {
+        let inner = self.log.inner();
+        let period = match heartbeat::wait_sealed(inner, stop) {
+            Some((_, p)) => Duration::from_nanos(p as u64),
+            None => return,
+        };
+        let locals: Vec<usize> =
+            self.replicas.iter().map(|r| r.node()).collect();
+        let needs: Vec<AtomicBool> =
+            locals.iter().map(|_| AtomicBool::new(false)).collect();
+        let worker = std::thread::current();
+        let quit = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| heartbeat::run(inner, &locals, &needs, &worker, &quit));
+            let _quit = heartbeat::StopOnDrop(&quit);
+            while !stop.load(Ordering::Acquire) {
+                std::thread::park_timeout(period);
+                for (rid, n) in needs.iter().enumerate() {
+                    if n.swap(false, Ordering::AcqRel) {
+                        let _aff = self.affinity_mngr.switch(rid);
+                        self.replicas[rid].try_sync(&self.log);
+                    }
+                }
+            }
+        });
     }
 
     #[cfg(feature = "async")]

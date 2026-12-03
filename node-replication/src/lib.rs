@@ -16,7 +16,7 @@
     doc_auto_cfg,
     core_intrinsics
 )]
-#[cfg(test)]
+#[cfg(any(test, feature = "std"))]
 extern crate std;
 
 extern crate alloc;
@@ -34,7 +34,7 @@ pub mod replica;
 pub mod cnr;
 pub mod nr;
 
-#[cfg(feature = "scr")]
+#[cfg(all(feature = "scr", feature = "std"))]
 #[path = "bulk-nr/mod.rs"]
 pub mod bulk_nr;
 

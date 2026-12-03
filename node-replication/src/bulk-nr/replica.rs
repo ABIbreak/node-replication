@@ -265,10 +265,6 @@ where
         }
     }
 
-    pub fn tick(&self, slog: &Log<W<D>>) {
-        self.try_sync(slog);
-    }
-
     fn exec_drain_locked<F: FnMut(R<D>, usize)>(
         &self,
         slog: &Log<W<D>>,

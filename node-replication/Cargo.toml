@@ -26,7 +26,7 @@ crossbeam-utils = {version = "0.8.5", default-features = false}
 # renamed to avoid confusion with our own `log` modules:
 logging = { version = "0.4", package = "log" }
 static_assertions = "1.1.0"
-nix = { version = "0.29.0", features = ["sched", "process"] }
+nix = { version = "0.29.0", features = ["sched", "process", "time"] }
 
 [target.'cfg(loom)'.dependencies]
 arr_macro = "0.2.1"
@@ -73,6 +73,7 @@ exhaustive = ["bench_utils/exhaustive"]
 
 # enable scr assumption so to cache flush log entries
 scr=[]
+std = []
 
 [[bench]]
 name = "hashmap"

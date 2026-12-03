@@ -34,6 +34,12 @@ pub const fn lines_for(bytes: usize) -> usize {
     (bytes + LINE - 1) / LINE
 }
 
+pub fn monotonic_ns() -> usize {
+    use nix::time::{clock_gettime, ClockId};
+    let t = clock_gettime(ClockId::CLOCK_MONOTONIC).expect("monotonic clock");
+    t.tv_sec() as usize * 1_000_000_000 + t.tv_nsec() as usize
+}
+
 #[inline(always)]
 fn relax() {
     core::hint::spin_loop();
@@ -105,6 +111,10 @@ pub struct LogInner {
     pub(crate) dhead: CachePadded<AtomicUsize>,
     pub(crate) dcommit: CachePadded<AtomicUsize>,
     pub(crate) dltails: [CachePadded<AtomicUsize>; MAX_REPLICAS_PER_LOG],
+    heartbeats: [CachePadded<AtomicUsize>; MAX_REPLICAS_PER_LOG],
+    dead: [CachePadded<AtomicBool>; MAX_REPLICAS_PER_LOG],
+    hb_epoch: CachePadded<AtomicUsize>,
+    hb_period: CachePadded<AtomicUsize>,
 }
 
 impl LogInner {
@@ -126,7 +136,69 @@ impl LogInner {
             dltails: core::array::from_fn(|_| {
                 CachePadded::new(AtomicUsize::new(0))
             }),
+            heartbeats: core::array::from_fn(|_| {
+                CachePadded::new(AtomicUsize::new(0))
+            }),
+            dead: core::array::from_fn(|_| {
+                CachePadded::new(AtomicBool::new(false))
+            }),
+            hb_epoch: CachePadded::new(AtomicUsize::new(0)),
+            hb_period: CachePadded::new(AtomicUsize::new(0)),
         }
+    }
+
+    pub fn registered(&self) -> usize {
+        self.next.load(Ordering::Acquire) - 1
+    }
+
+    pub fn set_beat(&self, r: usize, k: usize) {
+        self.heartbeats[r].store(k, Ordering::Release);
+    }
+
+    pub fn beats(&self, r: usize) -> usize {
+        self.heartbeats[r].load(Ordering::Acquire)
+    }
+
+    pub fn mark_dead(&self, r: usize) -> bool {
+        self.dead[r]
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    pub fn is_dead(&self, r: usize) -> bool {
+        self.dead[r].load(Ordering::Acquire)
+    }
+
+    pub fn ltail(&self, r: usize) -> usize {
+        self.ltails[r].load(Ordering::Acquire)
+    }
+
+    pub fn dltail(&self, r: usize) -> usize {
+        self.dltails[r].load(Ordering::Acquire)
+    }
+
+    pub fn commit_tail(&self) -> usize {
+        self.commit_tail.load(Ordering::Acquire)
+    }
+
+    pub fn is_sealed(&self) -> bool {
+        self.hb_epoch.load(Ordering::Acquire) != 0
+    }
+
+    pub fn schedule(&self) -> Option<(usize, usize)> {
+        let e = self.hb_epoch.load(Ordering::Acquire);
+        if e == 0 {
+            return None;
+        }
+        Some((e, self.hb_period.load(Ordering::Acquire)))
+    }
+
+    pub fn seal(&self, period_ns: usize) {
+        assert!(period_ns > 0);
+        let epoch = monotonic_ns() + period_ns;
+        let prev = self.hb_period.swap(period_ns, Ordering::AcqRel);
+        assert_eq!(prev, 0, "bulk_nr: log sealed twice");
+        self.hb_epoch.store(epoch, Ordering::Release);
     }
 
     #[doc(hidden)]
@@ -285,6 +357,9 @@ impl<W: Copy> Log<W> {
 
     pub fn register(&self) -> Option<LogToken> {
         loop {
+            if self.inner.is_sealed() {
+                return None;
+            }
             let n = self.inner.next.load(Ordering::Acquire);
             if n > MAX_REPLICAS_PER_LOG {
                 return None;
@@ -306,7 +381,27 @@ impl<W: Copy> Log<W> {
     }
 
     pub fn registered(&self) -> usize {
-        self.inner.next.load(Ordering::Acquire) - 1
+        self.inner.registered()
+    }
+
+    pub fn seal(&self, period: core::time::Duration) {
+        self.inner.seal(period.as_nanos() as usize);
+    }
+
+    pub fn is_sealed(&self) -> bool {
+        self.inner.is_sealed()
+    }
+
+    pub fn heartbeat_count(&self, r: usize) -> usize {
+        self.inner.beats(r)
+    }
+
+    pub fn mark_dead(&self, r: usize) -> bool {
+        self.inner.mark_dead(r)
+    }
+
+    pub fn is_dead(&self, r: usize) -> bool {
+        self.inner.is_dead(r)
     }
 
     pub fn head(&self) -> usize {
@@ -346,10 +441,11 @@ impl<W: Copy> Log<W> {
         self.inner.dltails[idx.0 - 1].fetch_max(v, Ordering::AcqRel);
     }
 
-    pub fn reader(&self, _idx: &LogToken) -> BulkReader<'_> {
+    pub fn reader(&self, idx: &LogToken) -> BulkReader<'_> {
         BulkReader {
             data: &self.data,
             inner: self.inner,
+            me: idx.0 - 1,
         }
     }
 
@@ -367,10 +463,13 @@ impl<W: Copy> Log<W> {
         self.inner.dcommit_advance(line_start, lines);
     }
 
-    pub(crate) fn find_min_tail(&self) -> (usize, usize) {
+    pub(crate) fn find_min_live_tail(&self) -> (usize, usize) {
         let n = self.registered();
         let mut best = (0, usize::MAX);
         for r in 0..n {
+            if self.is_dead(r) {
+                continue;
+            }
             let t = self.inner.ltails[r].load(Ordering::Acquire);
             if t < best.1 {
                 best = (r, t);
@@ -383,10 +482,13 @@ impl<W: Copy> Log<W> {
         }
     }
 
-    pub(crate) fn min_dltail(&self) -> (usize, usize) {
+    pub(crate) fn min_live_dltail(&self) -> (usize, usize) {
         let n = self.registered();
         let mut best = (0, usize::MAX);
         for r in 0..n {
+            if self.is_dead(r) {
+                continue;
+            }
             let t = self.inner.dltails[r].load(Ordering::Acquire);
             if t < best.1 {
                 best = (r, t);
@@ -400,7 +502,7 @@ impl<W: Copy> Log<W> {
     }
 
     pub fn refresh_dhead(&self) -> usize {
-        let (_, m) = self.min_dltail();
+        let (_, m) = self.min_live_dltail();
         let prev = self.inner.dhead.fetch_max(m, Ordering::AcqRel);
         core::cmp::max(prev, m)
     }
@@ -448,7 +550,7 @@ impl<W: Copy> Log<W> {
             if tail > head + len - GC_FROM_HEAD {
                 self.inner.mcs_release(me);
                 if waitgc % WARN_THRESHOLD == 0 {
-                    let (r, _) = self.find_min_tail();
+                    let (r, _) = self.find_min_live_tail();
                     warn!(
                         "append(ops.len()={}, {}) waits for gc on {}",
                         nops, idx.0, r
@@ -467,7 +569,7 @@ impl<W: Copy> Log<W> {
             let dtail = self.inner.dtail.load(Ordering::Acquire);
             if need > 0 && dtail + need > self.refresh_dhead() + dcap {
                 self.inner.mcs_release(me);
-                let (r, _) = self.min_dltail();
+                let (r, _) = self.min_live_dltail();
                 return Err(AppendError::NoDataSpace(r));
             }
 
@@ -563,7 +665,7 @@ impl<W: Copy> Log<W> {
         loop {
             let global_head = self.inner.head.load(Ordering::Acquire);
             let f = self.inner.tail.load(Ordering::Acquire);
-            let (r, min) = self.find_min_tail();
+            let (r, min) = self.find_min_live_tail();
 
             if min <= global_head {
                 if iteration % WARN_THRESHOLD == 0 {
@@ -598,7 +700,11 @@ impl<W: Copy> Log<W> {
         for r in 0..MAX_REPLICAS_PER_LOG {
             i.ltails[r].store(0, Ordering::SeqCst);
             i.dltails[r].store(0, Ordering::SeqCst);
+            i.dead[r].store(false, Ordering::SeqCst);
+            i.heartbeats[r].store(0, Ordering::SeqCst);
         }
+        i.hb_epoch.store(0, Ordering::SeqCst);
+        i.hb_period.store(0, Ordering::SeqCst);
         for e in self.ops.iter() {
             ptr::write(e.as_ptr(), Entry::default());
         }
@@ -608,10 +714,14 @@ impl<W: Copy> Log<W> {
 pub struct BulkReader<'a> {
     data: &'a [CacheLine],
     inner: &'a LogInner,
+    me: usize,
 }
 
 impl<'a> BulkReader<'a> {
     fn check(&self, line_start: usize) {
+        if self.inner.dead[self.me].load(Ordering::Acquire) {
+            panic!("bulk_nr: replica {} was marked dead", self.me);
+        }
         if line_start < self.inner.dhead.load(Ordering::Acquire) {
             panic!("bulk_nr: data at line {} was reclaimed", line_start);
         }
@@ -868,7 +978,7 @@ mod tests {
     }
 
     #[test]
-    fn lagging_replica_blocks_gc() {
+    fn dead_replica_unblocks_gc() {
         let l = L::new_heap(0, 0);
         let a = l.register().unwrap();
         let _b = l.register().unwrap();
@@ -891,6 +1001,32 @@ mod tests {
             assert!(appended <= len);
         }
         assert_eq!(l.head(), 0);
+        assert!(l.mark_dead(1));
+        assert!(!l.mark_dead(1));
+        let mut last_head = 0;
+        for _ in 0..3 * len {
+            l.append(&[op(1, 64)], &mut s, &a, nop).unwrap();
+            l.exec(&a, &mut |_o, _m| {});
+            l.commit_bulk(s[0], &[0u8; 64]);
+            l.set_dltail(&a, l.dcommit());
+            assert!(l.head() >= last_head);
+            last_head = l.head();
+        }
+        assert!(l.head() > len);
+        assert!(l.refresh_dhead() > len);
+    }
+
+    #[test]
+    #[should_panic]
+    fn dead_reader_panics() {
+        let l = L::new_heap(0, 0);
+        let a = l.register().unwrap();
+        let mut s = [0; 1];
+        l.append(&[op(1, 64)], &mut s, &a, nop).unwrap();
+        l.commit_bulk(s[0], &[0u8; 64]);
+        l.mark_dead(0);
+        let mut d = [0u8; 64];
+        l.reader(&a).read(0, 64, &mut d);
     }
 
     #[test]
