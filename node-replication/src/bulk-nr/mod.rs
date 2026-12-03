@@ -197,6 +197,16 @@ where
             affinity_mngr,
         })
     }
+
+    pub fn attach<F>(
+        log: Log<D::WriteOperation>,
+        chg_mem_affinity: F,
+    ) -> Result<Self, NodeReplicatedError>
+    where
+        F: Fn(AffinityChange) -> usize + Send + Sync + 'static,
+    {
+        Self::new(NonZeroUsize::new(1).unwrap(), chg_mem_affinity, log)
+    }
 }
 
 impl<D> NodeReplicated<D>

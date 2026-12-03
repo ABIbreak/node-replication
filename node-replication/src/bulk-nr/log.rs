@@ -5,7 +5,7 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::arch::x86_64::{_mm_mfence, _mm_sfence};
 use core::cell::{Cell, UnsafeCell};
-use core::mem::{size_of, ManuallyDrop};
+use core::mem::{align_of, size_of, ManuallyDrop};
 use core::ptr;
 #[cfg(not(loom))]
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -28,6 +28,8 @@ pub const DBATCH_MAX: usize = 16384;
 pub const DBATCH_MAX: usize = 4;
 
 pub const NIL: usize = usize::MAX;
+
+pub const INIT_MAGIC: usize = 0x6275_6c6b_6e72_0001;
 
 #[inline(always)]
 pub const fn lines_for(bytes: usize) -> usize {
@@ -99,6 +101,7 @@ impl QNode {
 
 #[repr(C)]
 pub struct LogInner {
+    init_magic: CachePadded<AtomicUsize>,
     pub(crate) head: CachePadded<AtomicUsize>,
     pub(crate) tail: CachePadded<AtomicUsize>,
     pub(crate) ctail: CachePadded<AtomicUsize>,
@@ -120,6 +123,7 @@ pub struct LogInner {
 impl LogInner {
     pub fn new() -> Self {
         LogInner {
+            init_magic: CachePadded::new(AtomicUsize::new(0)),
             head: CachePadded::new(AtomicUsize::new(0)),
             tail: CachePadded::new(AtomicUsize::new(0)),
             ctail: CachePadded::new(AtomicUsize::new(0)),
@@ -199,6 +203,14 @@ impl LogInner {
         let prev = self.hb_period.swap(period_ns, Ordering::AcqRel);
         assert_eq!(prev, 0, "bulk_nr: log sealed twice");
         self.hb_epoch.store(epoch, Ordering::Release);
+    }
+
+    pub fn set_ready(&self) {
+        self.init_magic.store(INIT_MAGIC, Ordering::Release);
+    }
+
+    pub fn is_ready(&self) -> bool {
+        self.init_magic.load(Ordering::Acquire) == INIT_MAGIC
     }
 
     #[doc(hidden)]
@@ -330,10 +342,60 @@ impl<W: Copy> Log<W> {
         let mut data = Vec::with_capacity(d);
         data.resize_with(d, CacheLine::default);
         let inner: &'static LogInner = Box::leak(Box::new(LogInner::new()));
+        inner.set_ready();
         Log {
             inner,
             ops: ManuallyDrop::new(ops.into_boxed_slice()),
             data: ManuallyDrop::new(data.into_boxed_slice()),
+        }
+    }
+
+    fn check_raw(ops: *mut u8, ops_len: usize, data: *mut u8, data_len: usize) {
+        assert_eq!(ops as usize % align_of::<OpEntry<W>>(), 0);
+        assert_eq!(data as usize % align_of::<CacheLine>(), 0);
+        assert!(ops_len.is_power_of_two() && ops_len >= Self::min_ops());
+        assert!(data_len.is_power_of_two() && data_len >= Self::min_data());
+    }
+
+    #[cfg(not(loom))]
+    pub unsafe fn init_raw(
+        inner: *mut LogInner,
+        ops: *mut u8,
+        ops_len: usize,
+        data: *mut u8,
+        data_len: usize,
+    ) {
+        Self::check_raw(ops, ops_len, data, data_len);
+        assert_eq!(inner as usize % align_of::<LogInner>(), 0);
+        ptr::write(inner, LogInner::new());
+        let e = ops as *mut OpEntry<W>;
+        for i in 0..ops_len {
+            ptr::write(e.add(i), CachePadded::new(Cell::new(Entry::default())));
+        }
+        ptr::write_bytes(data, 0, data_len * LINE);
+        (*inner).set_ready();
+    }
+
+    #[cfg(not(loom))]
+    pub unsafe fn from_raw(
+        inner: *const LogInner,
+        ops: *mut u8,
+        ops_len: usize,
+        data: *mut u8,
+        data_len: usize,
+    ) -> Self {
+        Self::check_raw(ops, ops_len, data, data_len);
+        assert_eq!(inner as usize % align_of::<LogInner>(), 0);
+        let inner: &'static LogInner = &*inner;
+        assert!(inner.is_ready());
+        let ops =
+            ptr::slice_from_raw_parts_mut(ops as *mut OpEntry<W>, ops_len);
+        let data =
+            ptr::slice_from_raw_parts_mut(data as *mut CacheLine, data_len);
+        Log {
+            inner,
+            ops: ManuallyDrop::new(Box::from_raw(ops)),
+            data: ManuallyDrop::new(Box::from_raw(data)),
         }
     }
 
@@ -360,6 +422,11 @@ impl<W: Copy> Log<W> {
             if self.inner.is_sealed() {
                 return None;
             }
+            assert_eq!(
+                self.inner.tail.load(Ordering::Acquire),
+                0,
+                "bulk_nr: every replica must register before the first append"
+            );
             let n = self.inner.next.load(Ordering::Acquire);
             if n > MAX_REPLICAS_PER_LOG {
                 return None;
@@ -439,6 +506,17 @@ impl<W: Copy> Log<W> {
     #[doc(hidden)]
     pub fn set_dltail(&self, idx: &LogToken, v: usize) {
         self.inner.dltails[idx.0 - 1].fetch_max(v, Ordering::AcqRel);
+    }
+
+    #[doc(hidden)]
+    pub fn entry(&self, logical: usize) -> Option<(LogOp<W>, usize)> {
+        let e = self.ops[self.index(logical)].as_ptr();
+        unsafe {
+            flush_object(e as *const Entry<LogOp<W>>);
+            _mm_mfence();
+            let e = ptr::read_volatile(e);
+            e.operation.map(|o| (o, e.replica))
+        }
     }
 
     pub fn reader(&self, idx: &LogToken) -> BulkReader<'_> {
@@ -1018,6 +1096,16 @@ mod tests {
 
     #[test]
     #[should_panic]
+    fn register_after_append_panics() {
+        let l = L::new_heap(0, 0);
+        let a = l.register().unwrap();
+        let mut s = [0; 1];
+        l.append(&[op(1, 0)], &mut s, &a, nop).unwrap();
+        let _ = l.register();
+    }
+
+    #[test]
+    #[should_panic]
     fn dead_reader_panics() {
         let l = L::new_heap(0, 0);
         let a = l.register().unwrap();
@@ -1052,5 +1140,45 @@ mod tests {
             h.join().unwrap();
         }
         assert_eq!(counter.load(Ordering::SeqCst), 80000);
+    }
+
+    #[test]
+    fn raw_roundtrip() {
+        let n = L::min_ops();
+        let d = L::min_data();
+        let inner =
+            Box::leak(Box::new(core::mem::MaybeUninit::<LogInner>::uninit()));
+        let ops: &mut [OpEntry<u64>] = Box::leak(
+            (0..n)
+                .map(|_| CachePadded::new(Cell::new(Entry::default())))
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+        );
+        let data: &mut [CacheLine] = Box::leak(
+            (0..d)
+                .map(|_| CacheLine::default())
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+        );
+        let (ip, op_, dp) = (
+            inner.as_mut_ptr(),
+            ops.as_mut_ptr() as *mut u8,
+            data.as_mut_ptr() as *mut u8,
+        );
+        unsafe { L::init_raw(ip, op_, n, dp, d) };
+        let a = unsafe { L::from_raw(ip, op_, n, dp, d) };
+        let b = unsafe { L::from_raw(ip, op_, n, dp, d) };
+        let t = a.register().unwrap();
+        let _u = b.register().unwrap();
+        let mut s = [0; 1];
+        a.append(&[op(9, 10)], &mut s, &t, nop).unwrap();
+        a.commit_bulk(s[0], b"0123456789");
+        assert_eq!(
+            b.entry(0).map(|(o, r)| (o.op, o.bytes, r)),
+            Some((9, 10, 1))
+        );
+        let mut dst = [0u8; 10];
+        b.reader(&t).read(0, 10, &mut dst);
+        assert_eq!(&dst, b"0123456789");
     }
 }
