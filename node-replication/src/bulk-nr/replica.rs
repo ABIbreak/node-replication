@@ -13,7 +13,7 @@ use crossbeam_utils::CachePadded;
 use loom::sync::atomic::{AtomicUsize, Ordering};
 
 use super::context::Context;
-use super::log::{Log, LogToken, WARN_THRESHOLD};
+use super::log::{Log, LogOp, LogToken, WARN_THRESHOLD};
 use super::rwlock::RwLock;
 use super::Dispatch;
 
@@ -32,10 +32,13 @@ where
     next: CachePadded<AtomicUsize>,
 
     contexts: Vec<
-        Context<<D as Dispatch>::WriteOperation, <D as Dispatch>::Response>,
+        Context<
+            LogOp<<D as Dispatch>::WriteOperation>,
+            <D as Dispatch>::Response,
+        >,
     >,
 
-    buffer: RefCell<Vec<<D as Dispatch>::WriteOperation>>,
+    buffer: RefCell<Vec<LogOp<<D as Dispatch>::WriteOperation>>>,
 
     inflight: RefCell<[usize; MAX_THREADS_PER_REPLICA]>,
 
@@ -116,7 +119,7 @@ where
             buffer: RefCell::new(Vec::with_capacity(
                 MAX_THREADS_PER_REPLICA
                     * Context::<
-                        <D as Dispatch>::WriteOperation,
+                        LogOp<<D as Dispatch>::WriteOperation>,
                         <D as Dispatch>::Response,
                     >::batch_size(),
             )),
@@ -124,7 +127,7 @@ where
             result: RefCell::new(Vec::with_capacity(
                 MAX_THREADS_PER_REPLICA
                     * Context::<
-                        <D as Dispatch>::WriteOperation,
+                        LogOp<<D as Dispatch>::WriteOperation>,
                         <D as Dispatch>::Response,
                     >::batch_size(),
             )),
@@ -158,6 +161,25 @@ where
         &self,
         slog: &Log<<D as Dispatch>::WriteOperation>,
         op: <D as Dispatch>::WriteOperation,
+        idx: ReplicaToken,
+    ) -> <D as Dispatch>::Response {
+        self.execute_log_op(slog, LogOp { op, bytes: 0 }, idx)
+    }
+
+    pub fn execute_mut_bulk_begin(
+        &self,
+        slog: &Log<<D as Dispatch>::WriteOperation>,
+        op: <D as Dispatch>::WriteOperation,
+        bytes: usize,
+        idx: ReplicaToken,
+    ) -> <D as Dispatch>::Response {
+        self.execute_log_op(slog, LogOp { op, bytes }, idx)
+    }
+
+    fn execute_log_op(
+        &self,
+        slog: &Log<<D as Dispatch>::WriteOperation>,
+        op: LogOp<<D as Dispatch>::WriteOperation>,
         idx: ReplicaToken,
     ) -> <D as Dispatch>::Response {
         while !self.make_pending(op, idx.tid()) {
@@ -227,8 +249,8 @@ where
         }
 
         let mut data = self.data.write(self.next.load(Ordering::Relaxed));
-        let mut f = |o: <D as Dispatch>::WriteOperation, _mine: bool| {
-            data.dispatch_mut(o);
+        let mut f = |o: LogOp<<D as Dispatch>::WriteOperation>, _mine: bool| {
+            data.dispatch_mut(o.op, o.bytes);
         };
 
         slog.exec(&self.log_tkn, &mut f);
@@ -261,7 +283,7 @@ where
     #[inline(always)]
     fn make_pending(
         &self,
-        op: <D as Dispatch>::WriteOperation,
+        op: LogOp<<D as Dispatch>::WriteOperation>,
         idx: usize,
     ) -> bool {
         self.contexts[idx - 1].enqueue(op, ())
@@ -303,8 +325,9 @@ where
         let next = self.next.load(Ordering::Relaxed);
         {
             let mut data = self.data.write(next);
-            let mut f = |o: <D as Dispatch>::WriteOperation, mine: bool| {
-                let _resp = data.dispatch_mut(o);
+            let mut f = |o: LogOp<<D as Dispatch>::WriteOperation>,
+                         mine: bool| {
+                let _resp = data.dispatch_mut(o.op, o.bytes);
                 if mine {
                     panic!("Ups -- we just lost a result?");
                 }
@@ -316,7 +339,7 @@ where
     #[inline(always)]
     fn collect_thread_ops(
         &self,
-        buffer: &mut Vec<D::WriteOperation>,
+        buffer: &mut Vec<LogOp<D::WriteOperation>>,
         operations: &mut [usize],
     ) {
         let num_registered_threads = self.next.load(Ordering::Relaxed);
@@ -347,8 +370,9 @@ where
         loop {
             let res = {
                 let mut data = self.data.write(num_registered_threads);
-                let f = |o: <D as Dispatch>::WriteOperation, mine: bool| {
-                    let resp = data.dispatch_mut(o);
+                let f = |o: LogOp<<D as Dispatch>::WriteOperation>,
+                         mine: bool| {
+                    let resp = data.dispatch_mut(o.op, o.bytes);
                     if mine {
                         results.push(resp);
                     }
@@ -369,8 +393,9 @@ where
                     {
                         let mut data = self.data.write(num_registered_threads);
                         let mut f =
-                            |o: <D as Dispatch>::WriteOperation, mine: bool| {
-                                let resp = data.dispatch_mut(o);
+                            |o: LogOp<<D as Dispatch>::WriteOperation>,
+                             mine: bool| {
+                                let resp = data.dispatch_mut(o.op, o.bytes);
                                 if mine {
                                     results.push(resp);
                                 }
@@ -386,8 +411,9 @@ where
 
         {
             let mut data = self.data.write(num_registered_threads);
-            let mut f = |o: <D as Dispatch>::WriteOperation, mine: bool| {
-                let resp = data.dispatch_mut(o);
+            let mut f = |o: LogOp<<D as Dispatch>::WriteOperation>,
+                         mine: bool| {
+                let resp = data.dispatch_mut(o.op, o.bytes);
                 if mine {
                     results.push(resp)
                 }
@@ -436,6 +462,7 @@ pub(crate) mod test {
         fn dispatch_mut(
             &mut self,
             _op: Self::WriteOperation,
+            _bytes: usize,
         ) -> Self::Response {
             self.junk += 1;
             return Ok(107);
@@ -453,13 +480,13 @@ pub(crate) mod test {
         assert_eq!(
             repl.buffer.borrow().capacity(),
             MAX_THREADS_PER_REPLICA
-                * Context::<u64, Result<u64, ()>>::batch_size()
+                * Context::<LogOp<u64>, Result<u64, ()>>::batch_size()
         );
         assert_eq!(repl.inflight.borrow().len(), MAX_THREADS_PER_REPLICA);
         assert_eq!(
             repl.result.borrow().capacity(),
             MAX_THREADS_PER_REPLICA
-                * Context::<u64, Result<u64, ()>>::batch_size()
+                * Context::<LogOp<u64>, Result<u64, ()>>::batch_size()
         );
         assert_eq!(repl.data.read(0).junk, 0);
     }
@@ -492,12 +519,12 @@ pub(crate) mod test {
         let lt = slog.register().unwrap();
         let repl = Replica::<Data>::new(lt);
         let mut o = vec![];
-        assert!(repl.make_pending(121, 8));
+        assert!(repl.make_pending(LogOp { op: 121, bytes: 0 }, 8));
         let ctxt_iter = repl.contexts[7].iter();
         assert_eq!(ctxt_iter.len(), 1);
         o.extend(ctxt_iter.map(|o| o.0));
         assert_eq!(o.len(), 1);
-        assert_eq!(o[0], 121);
+        assert_eq!(o[0].op, 121);
     }
 
     #[test]
@@ -505,11 +532,11 @@ pub(crate) mod test {
         let slog = Log::<u64>::new_heap(0);
         let lt = slog.register().unwrap();
         let repl = Replica::<Data>::new(lt);
-        for _i in 0..Context::<u64, Result<u64, ()>>::batch_size() {
-            assert!(repl.make_pending(121, 1))
+        for _i in 0..Context::<LogOp<u64>, Result<u64, ()>>::batch_size() {
+            assert!(repl.make_pending(LogOp { op: 121, bytes: 0 }, 1))
         }
 
-        assert!(!repl.make_pending(11, 1));
+        assert!(!repl.make_pending(LogOp { op: 11, bytes: 0 }, 1));
     }
 
     #[test]
@@ -519,7 +546,7 @@ pub(crate) mod test {
         let repl = Replica::<Data>::new(lt);
         let _idx = repl.register();
 
-        repl.make_pending(121, 1);
+        repl.make_pending(LogOp { op: 121, bytes: 0 }, 1);
         repl.try_combine(&slog);
 
         assert_eq!(repl.combiner.load(Ordering::SeqCst), 0);
@@ -534,7 +561,7 @@ pub(crate) mod test {
         let repl = Replica::<Data>::new(lt);
 
         repl.next.store(9, Ordering::SeqCst);
-        repl.make_pending(121, 8);
+        repl.make_pending(LogOp { op: 121, bytes: 0 }, 8);
         repl.try_combine(&slog);
 
         assert_eq!(repl.data.read(0).junk, 1);
@@ -549,7 +576,7 @@ pub(crate) mod test {
 
         repl.next.store(9, Ordering::SeqCst);
         repl.combiner.store(8, Ordering::SeqCst);
-        repl.make_pending(121, 1);
+        repl.make_pending(LogOp { op: 121, bytes: 0 }, 1);
         repl.try_combine(&slog);
 
         assert_eq!(repl.data.read(0).junk, 0);
@@ -574,7 +601,7 @@ pub(crate) mod test {
         let repl = Replica::<Data>::new(lt);
         let _idx = repl.register();
 
-        repl.make_pending(121, 1);
+        repl.make_pending(LogOp { op: 121, bytes: 0 }, 1);
 
         assert_eq!(repl.get_response(&slog, 1), Ok(107));
     }
@@ -597,7 +624,7 @@ pub(crate) mod test {
         let repl = Replica::<Data>::new(lt);
 
         let lt = slog.register().unwrap();
-        let o = [121, 212];
+        let o = [LogOp { op: 121, bytes: 0 }, LogOp { op: 212, bytes: 0 }];
         assert!(slog.append(&o, &lt, |_o, _mine| {}).is_ok());
         slog.exec(&lt, &mut |_o, _mine| {});
 

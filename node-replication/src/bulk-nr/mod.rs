@@ -17,7 +17,7 @@
 //!     fn dispatch(&self, _op: ()) -> u64 {
 //!         self.0
 //!     }
-//!     fn dispatch_mut(&mut self, op: u64) -> u64 {
+//!     fn dispatch_mut(&mut self, op: u64, _bytes: usize) -> u64 {
 //!         self.0 += op;
 //!         self.0
 //!     }
@@ -52,7 +52,7 @@ pub mod rwlock;
 #[path = "loom_rwlock.rs"]
 pub mod rwlock;
 
-pub use log::{Log, LogInner, OpEntry, MAX_REPLICAS_PER_LOG};
+pub use log::{Log, LogInner, LogOp, OpEntry, MAX_REPLICAS_PER_LOG};
 pub use replica::{CombinerLock, Replica, ReplicaId, ReplicaToken};
 
 pub trait Dispatch {
@@ -67,7 +67,11 @@ pub trait Dispatch {
 
     fn dispatch(&self, op: Self::ReadOperation<'_>) -> Self::Response;
 
-    fn dispatch_mut(&mut self, op: Self::WriteOperation) -> Self::Response;
+    fn dispatch_mut(
+        &mut self,
+        op: Self::WriteOperation,
+        bytes: usize,
+    ) -> Self::Response;
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -206,6 +210,17 @@ where
         tkn: ThreadToken,
     ) -> <D as Dispatch>::Response {
         self.replicas[tkn.rid].execute_mut(&self.log, op, tkn.rtkn)
+    }
+
+    #[doc(hidden)]
+    pub fn execute_mut_bulk_begin(
+        &self,
+        op: D::WriteOperation,
+        bytes: usize,
+        tkn: ThreadToken,
+    ) -> D::Response {
+        self.replicas[tkn.rid]
+            .execute_mut_bulk_begin(&self.log, op, bytes, tkn.rtkn)
     }
 
     pub fn execute(

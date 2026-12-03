@@ -27,6 +27,12 @@ fn relax() {
     loom::thread::yield_now();
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LogOp<W> {
+    pub op: W,
+    pub bytes: usize,
+}
+
 #[derive(Clone, Copy)]
 pub struct Entry<T: Copy> {
     pub(crate) operation: Option<T>,
@@ -42,7 +48,7 @@ impl<T: Copy> Default for Entry<T> {
     }
 }
 
-pub type OpEntry<W> = CachePadded<Cell<Entry<W>>>;
+pub type OpEntry<W> = CachePadded<Cell<Entry<LogOp<W>>>>;
 
 #[repr(C)]
 pub struct LogInner {
@@ -208,9 +214,9 @@ impl<W: Copy> Log<W> {
     }
 
     #[doc(hidden)]
-    pub fn append<F: FnMut(W, bool)>(
+    pub fn append<F: FnMut(LogOp<W>, bool)>(
         &self,
-        ops: &[W],
+        ops: &[LogOp<W>],
         idx: &LogToken,
         mut s: F,
     ) -> Result<Option<usize>, usize> {
@@ -267,7 +273,7 @@ impl<W: Copy> Log<W> {
                             replica: idx.0,
                         },
                     );
-                    flush_object(e as *const Entry<W>);
+                    flush_object(e as *const Entry<LogOp<W>>);
                 }
             }
             unsafe { _mm_sfence() };
@@ -285,7 +291,7 @@ impl<W: Copy> Log<W> {
     }
 
     #[doc(hidden)]
-    pub fn exec<F: FnMut(W, bool)>(&self, idx: &LogToken, d: &mut F) {
+    pub fn exec<F: FnMut(LogOp<W>, bool)>(&self, idx: &LogToken, d: &mut F) {
         let me = idx.0 - 1;
         let ltail = self.inner.ltails[me].load(Ordering::Acquire);
         let gtail = self.inner.commit_tail.load(Ordering::Acquire);
@@ -299,7 +305,7 @@ impl<W: Copy> Log<W> {
 
         for i in ltail..gtail {
             let e = self.ops[self.index(i)].as_ptr();
-            unsafe { flush_object(e as *const Entry<W>) };
+            unsafe { flush_object(e as *const Entry<LogOp<W>>) };
         }
         unsafe { _mm_mfence() };
 
@@ -331,7 +337,7 @@ impl<W: Copy> Log<W> {
         self.inner.commit_tail.store(start + n, Ordering::Release);
     }
 
-    fn advance_head<F: FnMut(W, bool)>(
+    fn advance_head<F: FnMut(LogOp<W>, bool)>(
         &self,
         idx: &LogToken,
         s: &mut F,
@@ -387,7 +393,11 @@ mod tests {
 
     type L = Log<u64>;
 
-    fn nop<W>(_o: W, _m: bool) {}
+    fn op(v: u64, bytes: usize) -> LogOp<u64> {
+        LogOp { op: v, bytes }
+    }
+
+    fn nop<W>(_o: LogOp<W>, _m: bool) {}
 
     #[test]
     fn entry_is_cache_padded() {
@@ -398,12 +408,13 @@ mod tests {
     fn append_publishes_in_order() {
         let l = L::new_heap(0);
         let t = l.register().unwrap();
-        assert!(l.append(&[1, 2, 3], &t, nop).is_ok());
+        let ops = [op(1, 0), op(2, 100), op(3, 0)];
+        assert!(l.append(&ops, &t, nop).is_ok());
         assert_eq!(l.tail(), 3);
         assert_eq!(l.commit_tail(), 3);
         let mut seen = Vec::new();
         l.exec(&t, &mut |o, m| seen.push((o, m)));
-        assert_eq!(seen, [(1, true), (2, true), (3, true)]);
+        assert_eq!(seen, [(ops[0], true), (ops[1], true), (ops[2], true)]);
         assert_eq!(l.ltail(0), 3);
     }
 
@@ -415,7 +426,7 @@ mod tests {
         let len = l.ops_len();
         let mut appended = 0;
         loop {
-            match l.append(&[1], &a, nop) {
+            match l.append(&[op(1, 0)], &a, nop) {
                 Ok(_) => {
                     appended += 1;
                     l.exec(&a, &mut |_o, _m| {});
@@ -438,10 +449,10 @@ mod tests {
         let len = l.ops_len();
         let mut last_head = 0;
         for k in 0..3 * len as u64 {
-            l.append(&[k], &a, nop).unwrap();
+            l.append(&[op(k, 0)], &a, nop).unwrap();
             let mut n = 0;
             l.exec(&b, &mut |o, _m| {
-                assert_eq!(o, k);
+                assert_eq!(o.op, k);
                 n += 1;
             });
             assert_eq!(n, 1);
