@@ -12,7 +12,7 @@ edition = "2018"
 keywords = ["numa", "log", "x86", "black-box", "replication"]
 license = "MIT OR Apache-2.0"
 name = "node-replication"
-readme = "README.md"
+#readme = "README.md"
 version = "1.0.0"
 
 [workspace]

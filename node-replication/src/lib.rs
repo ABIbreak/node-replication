@@ -9,11 +9,10 @@
 
 #![no_std]
 #![feature(
-    new_uninit,
     get_mut_unchecked,
     negative_impls,
-    allocator_api,
-    doc_auto_cfg,
+    allocator_ext,
+    doc_cfg,
     core_intrinsics
 )]
 #[cfg(any(test, feature = "std"))]
